@@ -394,12 +394,18 @@ impl UnityHost {
             desktop::forget_attachment();
         }
 
+        if self.mode == Mode::Desktop && self.state.attached {
+            if let Err(err) = desktop::refresh_system_wallpaper() {
+                crate::crash::write_host_log("warn", &format!("重新加载系统壁纸失败：{err}"));
+            }
+        }
+
         let cost = started.elapsed();
         if cost > Duration::from_millis(800) {
             crate::crash::write_host_log(
                 "warn",
                 &format!(
-                    "停止壁纸耗时 {:.1} 秒（PID {}）：结束进程 / detach 可能被跨进程消息卡住",
+                    "停止壁纸耗时 {:.1} 秒（PID {}）：包括结束进程、detach 和刷新系统壁纸",
                     cost.as_secs_f64(),
                     pid
                 ),

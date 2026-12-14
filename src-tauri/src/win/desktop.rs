@@ -306,6 +306,15 @@ pub fn attach(hwnd: HWND, monitor_index: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// WorkerW 子窗口销毁后，Win10 在上下排列的多屏上可能沿用错误的背景分块。
+/// 仅重绘窗口无效。传 NULL 让系统重新加载当前背景，空字符串会清空壁纸。
+/// 不写入用户配置，也不广播设置变更。
+pub fn refresh_system_wallpaper() -> windows::core::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_SETDESKWALLPAPER};
+
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, None, Default::default()) }
+}
+
 /// 清掉「当前挂在壁纸层的窗口」记录。
 ///
 /// 窗口被销毁（进程结束）后必须调用，否则 `is_wallpaper_window` / `last_attached`

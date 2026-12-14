@@ -76,6 +76,27 @@ export function createParamsEditor(): ParamsEditor {
   let reportClient = "";
   let reportAgeMs: number | null = null;
   let listening = false;
+  /** 上一次渲染时的「可见内容」指纹：上报每秒重发，内容没变就不重建行 DOM */
+  let lastRenderKey = "";
+
+  /**
+   * 渲染结果的指纹：只取页面真正会画出来的内容（参数值 / 锁定 / 可选项），
+   * 不含上报时间等易变字段。相同就不用重建行 DOM。
+   */
+  function renderKey(): string {
+    return JSON.stringify(
+      getSettings().customParams.flatMap((param) => {
+        if (isNodKey(param.key)) return [];
+        const report = reports.get(param.key) ?? reports.get(param.key.toLowerCase());
+        return [[
+          param.key,
+          param.value,
+          param.locked,
+          (report?.options ?? []).map((o) => [o.value, o.label]),
+        ]];
+      }),
+    );
+  }
 
   const listEl = h("div", { cls: "params" });
   const statusEl = h("div", { cls: "params__status muted" });
@@ -95,6 +116,12 @@ export function createParamsEditor(): ParamsEditor {
       reports.set(p.key, p);
       reports.set(p.key.toLowerCase(), p);
     }
+    // 壁纸端每 1–2 秒重发一次上报。内容没变时只刷新状态文字，绝不 replaceChildren：
+    // 那会把正在展开的原生 <select> 节点摘掉，下拉会「展开一会儿就自动隐藏」。
+    if (renderKey() === lastRenderKey) {
+      renderStatus();
+      return;
+    }
     render();
   }
 
@@ -110,6 +137,7 @@ export function createParamsEditor(): ParamsEditor {
 
   function commit(next: CustomParam[]): void {
     patchSettings({ customParams: next });
+    render();
   }
 
   /**
@@ -264,20 +292,36 @@ export function createParamsEditor(): ParamsEditor {
 
   /* ------------------------------------------------------------ 渲染 */
 
-  function renderStatus(): void {
-    if (reportAgeMs === null) {
-      statusEl.textContent = t("params.noReport");
-      statusEl.classList.remove("is-stale");
-      return;
+  /** 有原生下拉正在展开时不要动它的周边 DOM：WebView2 会把弹出层收起 */
+  function hasOpenDropdown(): boolean {
+    const el = document.activeElement;
+    if (!(el instanceof HTMLSelectElement)) return false;
+    try {
+      return el.matches(":open");
+    } catch {
+      return true;
     }
-    // 5 秒内算新鲜：壁纸端每秒都会随配置包回一发
-    const stale = reportAgeMs > 5000;
-    const seconds = (reportAgeMs / 1000).toFixed(1);
-    statusEl.textContent = reportClient
-      ? t("params.reportAt", [reportClient, seconds])
-      : t("params.reportAtNoClient", [seconds]);
-    statusEl.classList.toggle("is-stale", stale);
-    if (stale) statusEl.textContent += ` · ${t("params.staleHint")}`;
+  }
+
+  function renderStatus(): void {
+    if (hasOpenDropdown()) return;
+    let text: string;
+    let stale = false;
+    if (reportAgeMs === null) {
+      text = t("params.noReport");
+    } else {
+      // 5 秒内算新鲜：壁纸端每秒都会随配置包回一发
+      stale = reportAgeMs > 5000;
+      const seconds = (reportAgeMs / 1000).toFixed(1);
+      text = reportClient
+        ? t("params.reportAt", [reportClient, seconds])
+        : t("params.reportAtNoClient", [seconds]);
+      if (stale) text += ` · ${t("params.staleHint")}`;
+    }
+    // 只在文案真的变了才写：给 textContent 赋值会换掉文本节点，哪怕内容相同也算一次 DOM 变更，
+    // 会把正在展开的原生下拉收起。
+    if (statusEl.textContent !== text) statusEl.textContent = text;
+    if (statusEl.classList.contains("is-stale") !== stale) statusEl.classList.toggle("is-stale", stale);
   }
 
   function render(): void {
@@ -288,6 +332,7 @@ export function createParamsEditor(): ParamsEditor {
       listEl.append(h("div", { cls: "muted", text: t("params.empty") }));
     }
     renderStatus();
+    lastRenderKey = renderKey();
   }
 
   /* ------------------------------------------------------------ 组装 */

@@ -4,7 +4,7 @@
 //! * **UDP**（默认 `127.0.0.1:47810`）—— Unity 端零原生插件，丢一个 C# 脚本就能收。
 //!
 //! 三类包（协议见 `docs/protocol.md`）：
-//! * **帧包**（type 1，定长 440 字节）：频谱、波形、响度、节拍、BPM；
+//! * **帧包**（type 1，440 字节基础帧，智能模式附加 24 字节 NOD1）；
 //! * **配置包**（type 2，JSON）：目标帧率、音量、是否暂停、语言、屏幕尺寸、自定义参数；
 //! * **输入包**（type 3，JSON）：鼠标在壁纸窗口客户区里的位置与按键。
 //!
@@ -111,6 +111,10 @@ pub struct FramePayload {
     pub level: f32,
     pub beat: f32,
     pub bpm: f32,
+    pub nod_confidence: f32,
+    pub nod_scale: f32,
+    pub nod_mode: &'static str,
+    pub nod_predictable: bool,
     pub bass: f32,
     pub mid: f32,
     pub treble: f32,
@@ -218,6 +222,27 @@ impl AudioLink {
     /// socket 是「按地址」的资源：地址变了就重建，失败只记录不 panic ——
     /// 端口被占不该让整个采集停摆。
     fn apply_settings(&mut self, settings: &Settings) {
+        let sensitivity = settings
+            .custom_params
+            .iter()
+            .find(|p| p.key.eq_ignore_ascii_case("nodSensitivity"))
+            .and_then(|p| p.value.parse().ok())
+            .unwrap_or(1.0);
+        self.beat.set_sensitivity(sensitivity);
+        let enabled = |key: &str| {
+            settings
+                .custom_params
+                .iter()
+                .find(|p| p.key.eq_ignore_ascii_case(key))
+                .is_none_or(|p| {
+                    !matches!(
+                        p.value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "off" | "no"
+                    )
+                })
+        };
+        self.beat
+            .set_motion(enabled("nodAdaptive"), enabled("nodPredict"));
         self.settings = settings.clone();
         self.enabled = settings.audio_enabled;
         self.gain = settings.audio_gain;
@@ -434,7 +459,9 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, pid: u32, sample_rate: u32, frame
     let bass = mean(&frame.spectrum, 0, 8) * link.gain;
     let mid = mean(&frame.spectrum, 8, 40) * link.gain;
     let treble = mean(&frame.spectrum, 40, SPECTRUM_BINS) * link.gain;
-    let info = link.beat.process(bass, elapsed_ms(link.started));
+    let now_ms = elapsed_ms(link.started);
+    let energy = beat_energy(frame) * link.gain;
+    let info = link.beat.process(energy, now_ms);
 
     // 平滑响度：上升快、回落慢，界面和 Unity 两边都是这个值
     let rms = (frame.rms * link.gain).clamp(0.0, 1.0);
@@ -454,14 +481,18 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, pid: u32, sample_rate: u32, frame
             mid.clamp(0.0, 1.0),
             treble.clamp(0.0, 1.0),
         );
-        let packet = build_frame_packet(
+        let mut packet = build_frame_packet(
             link.seq,
             elapsed_ms(link.started),
             sample_rate,
             rms,
             peak,
             level,
-            info.beat,
+            if link.beat.pulse_active(now_ms) {
+                1.0
+            } else {
+                0.0
+            },
             info.bpm,
             bass,
             mid,
@@ -469,6 +500,10 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, pid: u32, sample_rate: u32, frame
             &frame.spectrum,
             &frame.waveform,
         );
+        let motion = link.beat.motion();
+        if motion.mode != "manual" {
+            motion.append_to(&mut packet);
+        }
         link.send_frame(&packet);
     }
 
@@ -507,6 +542,22 @@ fn emit_to_ui<R: Runtime>(
             level: link.level,
             beat,
             bpm,
+            nod_confidence: if link.enabled {
+                link.beat.motion().confidence
+            } else {
+                0.0
+            },
+            nod_scale: if link.enabled {
+                link.beat.motion().scale
+            } else {
+                0.0
+            },
+            nod_mode: if link.enabled {
+                link.beat.motion().mode
+            } else {
+                "idle"
+            },
+            nod_predictable: link.enabled && link.beat.motion().next_ms > 0.0,
             bass: mean(&frame.spectrum, 0, 8).clamp(0.0, 1.0),
             mid: mean(&frame.spectrum, 8, 40).clamp(0.0, 1.0),
             treble: mean(&frame.spectrum, 40, SPECTRUM_BINS).clamp(0.0, 1.0),
@@ -548,7 +599,8 @@ pub fn spawn_pump<R: Runtime>(app: AppHandle<R>) {
         .spawn(move || loop {
             std::thread::sleep(PUMP_INTERVAL);
             // 单次 panic 不该让推流线程默默死掉（那会表现为「壁纸还在但节奏不推了」）
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pump_once(&app)));
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pump_once(&app)));
             if outcome.is_err() {
                 crate::crash::write_crash(
                     "音频推流线程 panic",
@@ -594,8 +646,7 @@ pub fn spawn_report_listener<R: Runtime>(app: AppHandle<R>) {
                             }
                             Err(err) => {
                                 if let Some(link) = lock().as_mut() {
-                                    link.last_error =
-                                        format!("上报端口 {wanted} 绑定失败：{err}");
+                                    link.last_error = format!("上报端口 {wanted} 绑定失败：{err}");
                                 }
                                 std::thread::sleep(Duration::from_secs(2));
                                 continue;
@@ -834,9 +885,7 @@ fn input_json(link: &AudioLink) -> String {
     let pointer = crate::win::input::pointer_state();
     let hwnd = crate::win::desktop::last_attached()
         .map(|value| windows::Win32::Foundation::HWND(value as *mut std::ffi::c_void));
-    let (width, height) = hwnd
-        .map(crate::win::desktop::client_size)
-        .unwrap_or((0, 0));
+    let (width, height) = hwnd.map(crate::win::desktop::client_size).unwrap_or((0, 0));
     serde_json::json!({
         "type": "input",
         "pointer": {
@@ -871,7 +920,8 @@ fn build_frame_packet(
     spectrum: &[f32],
     waveform: &[f32],
 ) -> Vec<u8> {
-    let mut packet = vec![0u8; FRAME_PACKET_LEN];
+    let mut packet = Vec::with_capacity(FRAME_PACKET_LEN + 24);
+    packet.resize(FRAME_PACKET_LEN, 0u8);
     packet[0..4].copy_from_slice(&MAGIC);
     packet[4] = VERSION;
     packet[5] = TYPE_FRAME;
@@ -905,11 +955,24 @@ fn build_frame_packet(
     packet
 }
 
+// 短 FFT 窗口下低频柱会随波形相位起伏，用线性 RMS 稳定瞬态，
+// 低频和中低频共同加权，保留原来的显示频谱和协议 bass 数值。
+fn beat_energy(frame: &AudioFrame) -> f32 {
+    let bass = mean(&frame.spectrum, 0, 28);
+    let low_mid = mean(&frame.spectrum, 28, 50);
+    crate::beat::rhythm_energy(frame.rms, bass, low_mid)
+}
+
 fn mean(values: &[f32], from: usize, to: usize) -> f32 {
     let slice = values.get(from..to.min(values.len()));
     match slice {
         Some(slice) if !slice.is_empty() => {
-            slice.iter().copied().map(|value| value.max(0.0)).sum::<f32>() / slice.len() as f32
+            slice
+                .iter()
+                .copied()
+                .map(|value| value.max(0.0))
+                .sum::<f32>()
+                / slice.len() as f32
         }
         _ => 0.0,
     }
@@ -932,7 +995,9 @@ mod tests {
     #[test]
     fn frame_packet_layout_matches_the_contract() {
         let spectrum = sine_spectrum();
-        let waveform: Vec<f32> = (0..512).map(|i| if i % 2 == 0 { -0.5 } else { 0.5 }).collect();
+        let waveform: Vec<f32> = (0..512)
+            .map(|i| if i % 2 == 0 { -0.5 } else { 0.5 })
+            .collect();
         let packet = build_frame_packet(
             7, 1234, 48_000, 0.25, 0.5, 0.3, 1.0, 120.0, 0.4, 0.3, 0.2, &spectrum, &waveform,
         );
@@ -942,7 +1007,10 @@ mod tests {
         assert_eq!(packet[5], TYPE_FRAME);
         assert_eq!(u32::from_le_bytes(packet[8..12].try_into().unwrap()), 7);
         assert_eq!(u64::from_le_bytes(packet[12..20].try_into().unwrap()), 1234);
-        assert_eq!(u32::from_le_bytes(packet[20..24].try_into().unwrap()), 48_000);
+        assert_eq!(
+            u32::from_le_bytes(packet[20..24].try_into().unwrap()),
+            48_000
+        );
         assert!((f32::from_le_bytes(packet[24..28].try_into().unwrap()) - 0.25).abs() < 1e-6);
         assert!((f32::from_le_bytes(packet[52..56].try_into().unwrap()) - 120.0).abs() < 1e-4);
         // 频谱第一柱 0，最后一柱接近 255
@@ -957,7 +1025,19 @@ mod tests {
     #[test]
     fn missing_spectrum_bins_do_not_panic() {
         let packet = build_frame_packet(
-            1, 0, 48_000, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, &[], &[],
+            1,
+            0,
+            48_000,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            &[],
+            &[],
         );
         assert_eq!(packet.len(), FRAME_PACKET_LEN);
         assert!(packet[56..184].iter().all(|value| *value == 0));
@@ -1072,7 +1152,10 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&config_json(&link)).expect("配置包应当是合法 JSON");
 
-        let params = value.get("params").and_then(|v| v.as_array()).expect("应当带 params");
+        let params = value
+            .get("params")
+            .and_then(|v| v.as_array())
+            .expect("应当带 params");
         let beat = params
             .iter()
             .find(|p| p.get("key").and_then(|v| v.as_str()) == Some("beat"))
@@ -1092,13 +1175,60 @@ mod tests {
     }
 
     #[test]
+    fn nod_config_and_low_frequency_transients_reach_the_wallpaper() {
+        let mut settings = Settings::default();
+        for (key, value) in [
+            ("nodEnabled", "0"),
+            ("nodStrength", "1.25"),
+            ("nodSpeed", "0.8"),
+            ("nodSensitivity", "1.5"),
+        ] {
+            settings.custom_params.push(crate::prefs::CustomParam {
+                key: key.into(),
+                value: value.into(),
+                locked: false,
+            });
+        }
+        let mut link = AudioLink::new(&settings);
+        let config: serde_json::Value = serde_json::from_str(&config_json(&link)).unwrap();
+        for p in &settings.custom_params {
+            assert!(config["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|sent| sent["key"] == p.key && sent["value"] == p.value));
+        }
+        let lib = crate::pac::PacLibrary::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries/ProcessAudioCapture.dll"),
+        )
+        .unwrap();
+        let mut analyzer = crate::dsp::Analyzer::new(std::sync::Arc::new(lib), 48000, 1).unwrap();
+        let mut hits = Vec::new();
+        for i in 0..150 {
+            let amp = if i % 30 < 4 && i >= 30 { 0.3 } else { 0.1 };
+            let samples: Vec<_> = (0..800)
+                .map(|j| amp * (std::f32::consts::TAU * j as f32 / 800.0).sin())
+                .collect();
+            let frame = analyzer.analyze(&samples, 800).unwrap();
+            if link.beat.process(beat_energy(&frame), i * 1000 / 60).beat > 0.0 {
+                hits.push(i);
+            }
+        }
+        assert_eq!(hits, [30, 60, 90, 120]);
+    }
+
+    #[test]
     fn config_json_ships_the_params_the_wallpaper_expects() {
         // 控制端与壁纸端之间的契约：键名 / 默认值任何一边改了，这个测试都会立刻炸
         let settings = Settings::default();
         let link = AudioLink::new(&settings);
         let value: serde_json::Value =
             serde_json::from_str(&config_json(&link)).expect("配置包应当是合法 JSON");
-        let params = value.get("params").and_then(|v| v.as_array()).expect("应当带 params");
+        let params = value
+            .get("params")
+            .and_then(|v| v.as_array())
+            .expect("应当带 params");
 
         let find = |key: &str| -> String {
             params

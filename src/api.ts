@@ -166,6 +166,10 @@ export interface AudioFramePayload {
   level: number;
   beat: number;
   bpm: number;
+  nodConfidence: number;
+  nodScale: number;
+  nodMode: "idle" | "accent" | "full" | "half" | "quarter" | "manual";
+  nodPredictable: boolean;
   bass: number;
   mid: number;
   treble: number;

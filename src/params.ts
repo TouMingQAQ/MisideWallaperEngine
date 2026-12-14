@@ -18,6 +18,21 @@ import { h, icon, modalConfirm, modalPrompt } from "./ui";
 /** 预置参数键（与 Rust 侧 `prefs.rs` 的常量一致） */
 export const PARAM_BEAT = "beat";
 export const PARAM_COSTUME = "costume";
+export const NOD_RANGES = [
+  ["nodStrength", 0], ["nodSpeed", 0.5], ["nodSensitivity", 0.5],
+] as const;
+export const NOD_SWITCHES = ["nodEnabled", "nodAdaptive", "nodPredict"] as const;
+const nodKeys = [...NOD_SWITCHES, ...NOD_RANGES.map(([key]) => key)];
+const isNodKey = (key: string) => nodKeys.some((k) => k.toLowerCase() === key.toLowerCase());
+
+// 旧配置缺少这些键时，两端都按 1 处理。只在用户第一次调整时写入。
+export function setNodParam(key: string, value: string): void {
+  const customParams = [...getSettings().customParams];
+  const index = customParams.findIndex((p) => p.key.toLowerCase() === key.toLowerCase());
+  if (index < 0) customParams.push({ key, value, locked: false });
+  else customParams[index] = { ...customParams[index], key, value };
+  patchSettings({ customParams });
+}
 
 /** 哪些键算"预置项"（不可删除）。大小写不敏感比较，与 Rust 侧一致。 */
 const PRESET_KEYS = [PARAM_BEAT, PARAM_COSTUME];
@@ -218,7 +233,7 @@ export function createParamsEditor(): ParamsEditor {
         if (cleaned === "" || !KEY_PATTERN.test(cleaned)) return t("params.badKey");
         // 去重按大小写不敏感，与 Rust 侧一致
         if (
-          getSettings().customParams.some(
+          isNodKey(cleaned) || getSettings().customParams.some(
             (p) => p.key.toLowerCase() === cleaned.toLowerCase(),
           )
         ) {
@@ -267,7 +282,7 @@ export function createParamsEditor(): ParamsEditor {
 
   function render(): void {
     const params = getSettings().customParams;
-    const rows = params.map((param, index) => buildRow(param, index));
+    const rows = params.flatMap((param, index) => isNodKey(param.key) ? [] : [buildRow(param, index)]);
     listEl.replaceChildren(...rows);
     if (rows.length === 0) {
       listEl.append(h("div", { cls: "muted", text: t("params.empty") }));

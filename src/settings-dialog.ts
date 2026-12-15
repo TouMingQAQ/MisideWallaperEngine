@@ -1,6 +1,6 @@
 /**
  * src/settings-dialog.ts
- * 大号设置弹窗：壁纸库 / 音频 / 通用 / 关于 四个 tab。
+ * 大号设置弹窗：壁纸库 / 音频 / 米塔 / 通用 / 关于 各 tab。
  *
  * 遮罩、焦点陷阱、inert、Esc / 点遮罩关闭全部复用 ui.ts 里那套已经验证过的
  * `presentModal`（返回 { close, focus }），这里**不再写第二份关闭逻辑**。
@@ -10,6 +10,7 @@ import { h, icon, presentModal } from "./ui";
 import type { Tab, TabId } from "./tabs";
 import { createLibraryTab } from "./library";
 import { createAudioTab } from "./audio";
+import { createMitaTab } from "./params";
 import { createGeneralTab } from "./settings-panel";
 import { createAboutTab } from "./about";
 
@@ -22,13 +23,14 @@ export interface SettingsDialog {
   onOpenChange(fn: (open: boolean) => void): () => void;
 }
 
-const TAB_ORDER: TabId[] = ["library", "audio", "general", "about"];
+const TAB_ORDER: TabId[] = ["library", "audio", "mita", "general", "about"];
 
 export function createSettingsDialog(): SettingsDialog {
-  /* ---- 四个 tab 只建一次，切换时只换 DOM，不重建 ---- */
+  /* ---- 各 tab 只建一次，切换时只换 DOM，不重建 ---- */
   const tabs: Record<TabId, Tab> = {
     library: createLibraryTab(),
     audio: createAudioTab(),
+    mita: createMitaTab(),
     general: createGeneralTab(),
     about: createAboutTab(),
   };
@@ -39,6 +41,8 @@ export function createSettingsDialog(): SettingsDialog {
         return t("dialog.tabLibrary");
       case "audio":
         return t("dialog.tabAudio");
+      case "mita":
+        return t("dialog.tabMita");
       case "general":
         return t("dialog.tabGeneral");
       case "about":

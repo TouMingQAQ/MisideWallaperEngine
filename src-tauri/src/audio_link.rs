@@ -1181,6 +1181,8 @@ mod tests {
             ("nodEnabled", "0"),
             ("nodStrength", "1.25"),
             ("nodSpeed", "0.8"),
+            ("nodDownSpeed", "1.25"),
+            ("nodUpSpeed", "0.75"),
             ("nodSensitivity", "1.5"),
         ] {
             settings.custom_params.push(crate::prefs::CustomParam {

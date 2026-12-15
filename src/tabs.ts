@@ -15,5 +15,5 @@ export interface Tab {
   destroy?(): void;
 }
 
-/** 设置弹窗的四个 tab */
-export type TabId = "library" | "audio" | "general" | "about";
+/** 设置弹窗的 tab */
+export type TabId = "library" | "audio" | "mita" | "general" | "about";

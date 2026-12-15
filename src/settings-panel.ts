@@ -3,7 +3,7 @@
  * 设置弹窗「通用」tab：分组卡片（外观与语言 / 壁纸进程 / 暂停条件 / 输入 / 系统），
  * 每项改动立刻 save_settings（300ms 防抖），成功后给「已保存」反馈。
  */
-import { api, EV, safeListen, type AudioFramePayload, type MonitorInfo, type Settings, type ThemeMode } from "./api";
+import { api, type MonitorInfo, type Settings, type ThemeMode } from "./api";
 import {
   getDefaultLibraryDir,
   getLastSavedAt,
@@ -28,70 +28,10 @@ import {
   textInput,
   toggle,
 } from "./ui";
-import { createParamsEditor, NOD_RANGES, NOD_SWITCHES, setNodParam } from "./params";
 import type { Tab } from "./tabs";
 
 /** 保存成功后「已保存」提示显示的时长 */
 const SAVED_FLASH_MS = 1400;
-
-/** 只在通用页可见时订阅。显示最新一帧，停流后清除旧值。 */
-function createNodAnalysis() {
-  const metrics = (["bpm", "confidence", "scale", "mode", "prediction"] as const).map((key) => {
-    const label = h("dt");
-    const value = h("dd");
-    return { key, label, value, cell: h("div", {}, label, value) };
-  });
-  const element = h("dl", { cls: "nod-analysis" }, ...metrics.map((metric) => metric.cell));
-  let enabled = true;
-  let predict = true;
-  let frame: AudioFramePayload | undefined;
-  let lastFrameAt = 0;
-  let timer = 0;
-  let subscription: Promise<() => void> | undefined;
-
-  function render(): void {
-    if (performance.now() - lastFrameAt > 1500) frame = undefined;
-    const data = enabled ? frame : undefined;
-    const values = {
-      bpm: data && data.bpm > 0 ? data.bpm.toFixed(0) : "—",
-      confidence: data && Number.isFinite(data.nodConfidence) ? `${Math.round(data.nodConfidence * 100)}%` : "—",
-      scale: data && Number.isFinite(data.nodScale) ? `${data.nodScale.toFixed(2)}×` : "—",
-      mode: data?.nodMode ? t(`settings.nodMode.${data.nodMode}`) : "—",
-      prediction: !predict ? t("settings.nodOff") : data?.nodPredictable == null ? "—"
-        : data.nodPredictable ? t("settings.nodReady") : t("settings.nodWaiting"),
-    };
-    for (const { key, value } of metrics) {
-      if (value.textContent !== values[key]) value.textContent = values[key];
-    }
-  }
-
-  return {
-    element,
-    sync(active: boolean, prediction: boolean): void {
-      enabled = active;
-      predict = prediction;
-      element.setAttribute("aria-label", t("settings.nodAnalysis"));
-      for (const { key, label } of metrics) label.textContent = t(`settings.nodMetric.${key}`);
-      render();
-    },
-    start(): void {
-      if (subscription) return;
-      const pending = safeListen<AudioFramePayload>(EV.audioFrame, (payload) => {
-        if (subscription !== pending) return;
-        frame = payload;
-        lastFrameAt = performance.now();
-      });
-      subscription = pending;
-      timer = window.setInterval(render, 200);
-    },
-    stop(): void {
-      window.clearInterval(timer);
-      void subscription?.then((unlisten) => unlisten());
-      subscription = undefined;
-      frame = undefined;
-    },
-  };
-}
 
 export function createGeneralTab(): Tab {
   let lastSavedSeen = 0;
@@ -345,50 +285,6 @@ export function createGeneralTab(): Tab {
   );
   const systemCard = card(t("settings.groupSystem"), "", systemBody);
 
-  /* ------------------------------------------------------------ 米塔点头 */
-
-  const nodSwitches = NOD_SWITCHES.map((key) => {
-    const control = toggle(true, (checked) => setNodParam(key, checked ? "1" : "0"));
-    return { key, input: control.querySelector("input")!, row: settingRow("", "", control) };
-  });
-  const nodRanges = NOD_RANGES.map(([key, min]) => {
-    const range = h("input", { type: "range" });
-    range.min = String(min);
-    range.max = "2";
-    range.step = "0.05";
-    range.style.width = "150px";
-    const value = h("span", { cls: "mono", attrs: { style: "width:52px" } });
-    range.addEventListener("input", () => setNodParam(key, range.value));
-    return { key, range, value, row: settingRow("", "", [range, value]) };
-  });
-  const analysis = createNodAnalysis();
-  const nodCard = card("", "", h("div", { cls: "nod-settings" },
-    ...nodSwitches.map(({ row }) => row.row),
-    ...nodRanges.map(({ row }) => row.row),
-    analysis.element,
-  ));
-
-  /* ------------------------------------------------------------ 自定义参数 */
-
-  // 参数编辑器自带增删改 + 壁纸端上报的可选项下拉，整块塞进一张卡片
-  const paramsEditor = createParamsEditor();
-  const reportPortInput = numberInput(
-    getSettings().reportPort,
-    (value) => patchSettings({ reportPort: Math.max(0, Math.round(value)) }),
-    { min: 0, max: 65535, width: 96 },
-  );
-  const paramsCard = card(
-    t("params.title"),
-    t("params.desc"),
-    h(
-      "div",
-      {},
-      paramsEditor.element,
-      settingRow(t("params.reportPort"), t("params.reportPortHint"), [reportPortInput]).row,
-    ),
-    paramsEditor.addButton,
-  );
-
   /* ------------------------------------------------------------ 页面骨架 */
 
   // tab 名已经说明这是「通用」，不再自带标题，只留「已保存」反馈
@@ -399,8 +295,6 @@ export function createGeneralTab(): Tab {
     head,
     appearanceCard.element,
     processCard.element,
-    nodCard.element,
-    paramsCard.element,
     pauseCard.element,
     inputCard.element,
     systemCard.element,
@@ -434,19 +328,6 @@ export function createGeneralTab(): Tab {
     pauseCard.setText(t("settings.groupPause"), "");
     inputCard.setText(t("settings.groupInput"), "");
     systemCard.setText(t("settings.groupSystem"), "");
-    paramsCard.setText(t("params.title"), t("params.desc"));
-    nodCard.setText(t("settings.nodTitle"), "");
-    for (const { key, input, row } of nodSwitches) {
-      const label = t(`settings.${key}`);
-      input.setAttribute("aria-label", label);
-      row.setText(label, t(`settings.${key}Hint`));
-    }
-    for (const { key, row, range } of nodRanges) {
-      const label = t(`settings.${key}` as const);
-      range.setAttribute("aria-label", label);
-      row.setText(label, key === "nodSensitivity" ? t("settings.nodSensitivityHint") : "");
-    }
-    paramsEditor.renderStatic();
     themeSeg.setLabels([t("settings.themeDark"), t("settings.themeLight"), t("settings.themeSystem")]);
     const langOptions = languageSelect.querySelectorAll("option");
     if (langOptions[0]) langOptions[0].textContent = t("settings.languageZh");
@@ -474,9 +355,6 @@ export function createGeneralTab(): Tab {
     renderSeg.setValue(String(s.renderScale));
     monitorSelect.value = String(s.monitorIndex);
     if (monitorSelect.selectedIndex < 0) monitorSelect.value = "-1";
-    if (document.activeElement !== reportPortInput && reportPortInput.value !== String(s.reportPort)) {
-      reportPortInput.value = String(s.reportPort);
-    }
     if (force || document.activeElement !== extraArgsInput) {
       if (extraArgsInput.value !== s.extraArgs) extraArgsInput.value = s.extraArgs;
     }
@@ -490,21 +368,6 @@ export function createGeneralTab(): Tab {
       if (input && input.checked !== checked) input.checked = checked;
     };
     setToggle(mutedToggle, s.muted);
-    const readNod = (key: string) => s.customParams.find((p) => p.key.toLowerCase() === key.toLowerCase())?.value;
-    const isOn = (key: string) => !/^(0|false|off|no)$/i.test(readNod(key)?.trim() ?? "1");
-    const enabled = isOn("nodEnabled");
-    const adaptive = enabled && isOn("nodAdaptive");
-    for (const { key, input } of nodSwitches) {
-      input.checked = isOn(key);
-      input.disabled = key === "nodPredict" ? !adaptive : key === "nodAdaptive" && !enabled;
-    }
-    analysis.sync(s.audioEnabled && enabled, adaptive && isOn("nodPredict"));
-    for (const { key, range, value } of nodRanges) {
-      const raw = Number(readNod(key) || "1");
-      range.value = Number.isFinite(raw) ? String(raw) : "1";
-      value.textContent = `${Number(range.value).toFixed(2)}×`;
-      range.disabled = !enabled;
-    }
     setToggle(pauseFullscreen, s.pauseOnFullscreen);
     setToggle(pauseBattery, s.pauseOnBattery);
     setToggle(pauseBatterySaver, s.pauseOnBatterySaver);
@@ -596,21 +459,15 @@ export function createGeneralTab(): Tab {
     onShow(): void {
       renderStatic();
       syncControls(true);
-      analysis.start();
       // 从别的页面回来时，可能刚刚改过设置（比如壁纸库换了目录）
       checkSaved(true);
       void refreshMonitors();
       renderLibraryDirHint();
-      // 壁纸端可能在这期间上报过新的可选值（例如换了服装表）
-      paramsEditor.refresh();
     },
-    onHide: analysis.stop,
     destroy(): void {
-      analysis.stop();
       if (flashTimer !== 0) window.clearTimeout(flashTimer);
       for (const un of unsubs) un();
       unsubs.length = 0;
-      paramsEditor.destroy();
     },
   };
 }

@@ -355,13 +355,11 @@ fn normalize_params(params: Vec<CustomParam>) -> Vec<CustomParam> {
         }
     }
 
-    // 节拍：缺失补 `1` 并强制锁定（"默认带有节拍参数并锁定"的落实点）
+    // 兼容旧壁纸。清除历史关闭值，避免隐藏的开关覆盖「跟随鼓点」。
     match find_param_ci(&mut out, PARAM_BEAT) {
         Some(existing) => {
             existing.locked = true;
-            if existing.value.trim().is_empty() {
-                existing.value = "1".to_string();
-            }
+            existing.value = "1".to_string();
         }
         None => out.push(CustomParam {
             key: PARAM_BEAT.to_string(),
@@ -379,6 +377,18 @@ fn normalize_params(params: Vec<CustomParam>) -> Vec<CustomParam> {
         });
     }
 
+    // 加载及保存时补全缺失的点头参数，旧版共用速度优先于新默认值。
+    let legacy = find_param_ci(&mut out, "nodSpeed").map(|p| p.value.clone());
+    for (key, value) in [
+        ("nodEnabled", "1"), ("nodAdaptive", "1"), ("nodPredict", "1"),
+        ("nodStrength", "2.00"), ("nodSensitivity", "1.65"),
+        ("nodDownSpeed", legacy.as_deref().unwrap_or("0.20")),
+        ("nodUpSpeed", legacy.as_deref().unwrap_or("0.45")),
+    ] {
+        if find_param_ci(&mut out, key).is_none() {
+            out.push(CustomParam { key: key.into(), value: value.into(), locked: false });
+        }
+    }
     out
 }
 
@@ -515,6 +525,21 @@ mod tests {
     }
 
     #[test]
+    fn nod_defaults_preserve_existing_and_legacy_speeds() {
+        let mut params = normalize_params(vec![]);
+        for (key, expected) in [("nodEnabled", "1"), ("nodAdaptive", "1"), ("nodPredict", "1"),
+            ("nodStrength", "2.00"), ("nodSensitivity", "1.65"), ("nodDownSpeed", "0.20"), ("nodUpSpeed", "0.45")] {
+            assert_eq!(find_param_ci(&mut params, key).unwrap().value, expected);
+        }
+        let mut old = normalize_params(vec![
+            CustomParam { key: "nodSpeed".into(), value: "0.8".into(), locked: false },
+            CustomParam { key: "nodUpSpeed".into(), value: "0".into(), locked: false },
+        ]);
+        assert_eq!(find_param_ci(&mut old, "nodDownSpeed").unwrap().value, "0.8");
+        assert_eq!(find_param_ci(&mut old, "nodUpSpeed").unwrap().value, "0");
+    }
+
+    #[test]
     fn defaults_ship_beat_locked_and_costume_unlocked() {
         let params = Settings::default().custom_params;
         let beat = params
@@ -568,10 +593,7 @@ mod tests {
             .find(|p| p.key.eq_ignore_ascii_case(PARAM_BEAT))
             .expect("节拍参数必须被补回");
         assert!(beat.locked, "锁定状态必须被强制恢复");
-        assert_eq!(
-            beat.value, "0",
-            "值本身是用户可调的自由度，只锁「不可关闭」这一点"
-        );
+        assert_eq!(beat.value, "1", "旧设置不应阻止跟随鼓点");
         assert!(
             params
                 .iter()

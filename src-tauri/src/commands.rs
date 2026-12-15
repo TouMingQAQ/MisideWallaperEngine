@@ -1738,8 +1738,9 @@ pub fn run_app() {
             // 音频链路与推流线程
             audio_link::configure(&settings);
             audio_link::spawn_pump(handle.clone());
-            // 反向通道：接收壁纸端上报的参数能力（服装列表等）
-            audio_link::spawn_report_listener(handle.clone());
+            if settings.report_port != 0 {
+                audio_link::spawn_report_listener(handle.clone());
+            }
 
             // 托盘
             if let Err(err) = crate::tray::setup(&handle) {

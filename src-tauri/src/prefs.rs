@@ -46,8 +46,8 @@ pub const PARAM_COSTUME: &str = "costume";
 /// 服装参数的「随机换一套」魔法值。
 pub const PARAM_COSTUME_RANDOM: &str = "random";
 
-/// 接收壁纸端上报的默认 UDP 端口（与推流端口错开，避免自收自发）。
-pub const DEFAULT_REPORT_PORT: u16 = 47811;
+/// 保留旧协议字段，0 通知壁纸关闭参数上报。
+pub const DEFAULT_REPORT_PORT: u16 = 0;
 
 /// 参数键合法字符：字母、数字、下划线，长度 1–32。
 ///
@@ -266,12 +266,8 @@ impl Settings {
         self.preview_height = self.preview_height.clamp(180, 2160);
 
         self.custom_params = normalize_params(std::mem::take(&mut self.custom_params));
-        // 上报端口：`0` 是明确的"关闭"，保留；其余低于 1024 的一律落回默认值
-        self.report_port = if self.report_port != 0 && self.report_port < 1024 {
-            DEFAULT_REPORT_PORT
-        } else {
-            self.report_port
-        };
+        // 旧版保存的 47811 或自定义端口也统一停用。
+        self.report_port = DEFAULT_REPORT_PORT;
 
         if self.audio_source != "process" {
             // 自动模式下不保留旧的手动进程名，免得界面看到一个"其实没生效"的选择
@@ -683,13 +679,13 @@ mod tests {
     }
 
     #[test]
-    fn a_silly_report_port_falls_back() {
+    fn legacy_report_port_is_disabled() {
         let settings = Settings {
-            report_port: 80,
+            report_port: 47811,
             ..Default::default()
         }
         .normalized();
-        assert_eq!(settings.report_port, DEFAULT_REPORT_PORT);
+        assert_eq!(settings.report_port, 0);
         // 0 = 显式关闭上报，应当被保留
         let off = Settings {
             report_port: 0,

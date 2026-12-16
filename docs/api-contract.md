@@ -43,7 +43,7 @@ JSON 一律 **camelCase**。字段全部有默认值：文件缺失 / 坏掉 / �
 | `inputForward` | bool | `false` | 是否把鼠标/键盘转发给壁纸窗口（合成窗口消息，**不抢前台焦点**） |
 | `inputLocked` | bool | `false` | 锁定：完全不转发（防误触） |
 | `customParams` | array | 见下 | 透传给壁纸端的业务参数（宿主不解释语义） |
-| `reportPort` | number | `47811` | 接收壁纸端「参数能力上报」的 UDP 端口，`0` = 关闭 |
+| `reportPort` | number | `0` | 固定关闭壁纸参数上报，旧配置也会归零 |
 | `autoStart` | bool | `false` | 开机自启 |
 | `closeToTray` | bool | `true` | 点 × 收进托盘而不是退出 |
 | `previewWidth` | number | `960` | 预览窗口宽（CSS 像素） |
@@ -236,10 +236,10 @@ Rust 命令名一律 snake_case，**参数名一律 camelCase**（Tauri 会自�
 | `stop_wallpaper` | — | `RuntimeState` |
 | `reload_wallpaper` | — | `RuntimeState` |
 | `toggle_pause` | — | `RuntimeState` |
-| `set_volume` | `volume: number` | `RuntimeState` |
+| `set_volume` | `volume: number`，`persist?: boolean`（默认 `true`，设为 `false` 时只试听当前音量） | `RuntimeState` |
 | `set_muted` | `muted: boolean` | `RuntimeState` |
 | `wallpaper_state` | — | `RuntimeState` |
-| `wallpaper_thumbnail` | — | `ArrayBuffer`（裸二进制）：`[width u32 LE][height u32 LE][RGBA 像素，自上而下]`；**0 字节 = 拿不到预览**（没运行 / 已暂停 / 抓不到画面） |
+| `wallpaper_thumbnail` | — | `ArrayBuffer`（裸二进制）：`[width u32 LE][height u32 LE][RGBA 像素，自上而下]`；**0 字节 = 本轮无预览画面**（主窗口隐藏或最小化 / 壁纸未运行或暂停 / 捕获失败） |
 | `list_audio_targets` | — | `AudioTarget[]` |
 | `audio_status` | — | `AudioStatus` |
 | `param_report` | — | `ParamReportSnapshot`（壁纸端上报的参数能力，见 2.8） |
@@ -252,9 +252,8 @@ Rust 命令名一律 snake_case，**参数名一律 camelCase**（Tauri 会自�
 | `ui_heartbeat` | — | `void`（界面每 3 秒一次，供看门狗判断渲染进程是否存活） |
 
 > `wallpaper_thumbnail` 是主界面「当前壁纸预览」用的，走 `PrintWindow(PW_RENDERFULLCONTENT)` +
-> `StretchBlt` 缩到 720px 宽以内。抓图放在独立线程并带 1500ms 超时：壁纸进程被挂起或窗口
-> 卡死时不会把调用线程拖住，超时直接返回 0 字节并记一条 warning。用 DirectX 独占渲染的窗口
-> 经常只能抓到全黑帧，宿主也按「抓不到」处理，界面应该显示占位文案而不是一块黑屏。
+> `StretchBlt` 缩到 720px 宽以内。独立线程复用抓图资源，调用方最多等待 1500ms。超时返回
+> 0 字节，并限频记录告警。捕获失败时保留最近一帧，持续无画面时提示当前预览状态。
 
 ## 4. 事件（`listen`）
 
@@ -320,7 +319,7 @@ JSON 形如：
     { "key": "beat", "value": "1", "locked": true },
     { "key": "costume", "value": "random", "locked": false }
   ],
-  "reportPort": 47811,
+  "reportPort": 0,
   "screen": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
   "source": { "pid": 32440, "process": "cloudmusic.exe" }
 }
@@ -353,7 +352,7 @@ JSON 形如：
 
 **D. 上报包（type = 4，方向相反：Unity → 宿主）**：包头与配置包相同。
 
-壁纸端把「参数能力」（可用服装列表、当前值）发到配置包里的 `reportPort`。
+以下为旧版协议。当前桌面端使用本地服装列表，`reportPort` 固定为 `0`，壁纸端不发送参数上报。
 这是唯一一条反向通道，存在的理由是：`costume` 有哪些可选值只有壁纸端知道。
 
 ```json

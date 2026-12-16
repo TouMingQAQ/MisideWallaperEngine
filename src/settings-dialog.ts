@@ -17,6 +17,7 @@ import { createAboutTab } from "./about";
 export interface SettingsDialog {
   /** 打开弹窗；可指定初始 tab（例如空状态点「导入」→ library） */
   open(tab?: TabId): void;
+  importWallpaper(): void;
   close(): void;
   isOpen(): boolean;
   /** 关闭状态变化（主界面据此暂停缩略图轮询之类的动作） */
@@ -27,8 +28,9 @@ const TAB_ORDER: TabId[] = ["library", "audio", "mita", "general", "about"];
 
 export function createSettingsDialog(): SettingsDialog {
   /* ---- 各 tab 只建一次，切换时只换 DOM，不重建 ---- */
+  const library = createLibraryTab();
   const tabs: Record<TabId, Tab> = {
-    library: createLibraryTab(),
+    library,
     audio: createAudioTab(),
     mita: createMitaTab(),
     general: createGeneralTab(),
@@ -196,6 +198,10 @@ export function createSettingsDialog(): SettingsDialog {
   return {
     open(tab?: TabId): void {
       doOpen(tab);
+    },
+    importWallpaper(): void {
+      doOpen("library");
+      void library.importWallpaper();
     },
     close(): void {
       doClose();

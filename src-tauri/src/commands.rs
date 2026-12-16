@@ -7,7 +7,7 @@
 //! * **采集发射线程**（`capture`）—— 帧包与界面可视化事件。
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,8 @@ struct SourceState {
 pub struct AppState {
     settings: Mutex<Settings>,
     host: Mutex<UnityHost>,
+    main_hwnd: OnceLock<isize>,
+    preview_volume: Mutex<Option<f32>>,
     library: Mutex<Option<Arc<PacLibrary>>>,
     dll_error: Mutex<Option<String>>,
     capture: Mutex<Option<ActiveCapture>>,
@@ -114,6 +116,8 @@ impl Default for AppState {
         Self {
             settings: Mutex::new(Settings::default()),
             host: Mutex::new(UnityHost::default()),
+            main_hwnd: OnceLock::new(),
+            preview_volume: Mutex::new(None),
             library: Mutex::new(None),
             dll_error: Mutex::new(None),
             capture: Mutex::new(None),
@@ -692,7 +696,7 @@ fn format_duration(ms: u64) -> String {
 
 fn scan_once(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let settings = state.settings();
+    let mut settings = state.settings();
     crash::set_stage("采样系统状态");
     let system = control::system_state(&settings);
 
@@ -719,6 +723,12 @@ fn scan_once(app: &AppHandle) {
     crash::set_stage("同步壁纸进程/窗口");
     let (snapshot, auto_pause_note, attached_changed, exit_report) = {
         let mut host = lock(&state.host);
+        // 获取 host 锁后重读音量，避免本轮扫描覆盖已经应用的新值。
+        {
+            let current = lock(&state.settings);
+            settings.volume = lock(&state.preview_volume).unwrap_or(current.volume);
+            settings.muted = current.muted;
+        }
         let previous = host.state();
         let was_auto_paused = previous.auto_paused;
         let was_attached = previous.attached;
@@ -1185,43 +1195,74 @@ fn toggle_pause(app: AppHandle, state: State<'_, AppState>) -> Result<RuntimeSta
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn set_volume(app: AppHandle, state: State<'_, AppState>, volume: f32) -> RuntimeState {
-    let mut settings = state.settings();
-    settings.volume = volume.clamp(0.0, 1.0);
-    let _ = prefs::store(&app, &settings);
-    state.set_settings(settings.clone());
-    prefs::broadcast(&app, &settings);
+#[tauri::command(async)]
+fn set_volume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    volume: f32,
+    persist: Option<bool>,
+) -> Result<RuntimeState, String> {
+    let volume = volume.clamp(0.0, 1.0);
+    let persist = persist.unwrap_or(true);
+    let host = lock(&state.host);
+    let mut snapshot = host.state();
+    let mut settings = lock(&state.settings);
+    let mut preview = lock(&state.preview_volume);
 
-    // 立刻生效一次，不等下一轮扫描
-    let snapshot = state.runtime();
-    if snapshot.pid != 0 {
-        if let Err(err) = control::set_process_volume(snapshot.pid, Some(settings.volume), None) {
+    if persist {
+        let mut next = settings.clone();
+        next.volume = volume;
+        *preview = None;
+        if let Err(err) = prefs::store(&app, &next) {
+            // 预览已经改变了会话音量，落盘失败时恢复之前的设置。
+            if let Err(restore_err) =
+                control::set_process_volume(snapshot.pid, Some(settings.volume), None)
+            {
+                log(&app, "warn", restore_err);
+            }
+            return Err(err);
+        }
+        *settings = next;
+        prefs::broadcast(&app, &settings);
+    } else {
+        *preview = Some(volume);
+    }
+
+    snapshot.volume = volume;
+    snapshot.muted = settings.muted;
+    drop(preview);
+    drop(settings);
+    // 没有音频会话时，扫描线程会在会话出现后补设。
+    if let Err(err) = control::set_process_volume(snapshot.pid, Some(volume), None) {
+        if persist {
             log(&app, "warn", err);
         }
     }
-    let mut snapshot = state.runtime();
-    snapshot.volume = settings.volume;
-    snapshot
+    Ok(snapshot)
 }
 
-#[tauri::command]
-fn set_muted(app: AppHandle, state: State<'_, AppState>, muted: bool) -> RuntimeState {
-    let mut settings = state.settings();
-    settings.muted = muted;
-    let _ = prefs::store(&app, &settings);
-    state.set_settings(settings.clone());
+#[tauri::command(async)]
+fn set_muted(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<RuntimeState, String> {
+    let host = lock(&state.host);
+    let mut snapshot = host.state();
+    let mut settings = lock(&state.settings);
+    let mut next = settings.clone();
+    next.muted = muted;
+    prefs::store(&app, &next)?;
+    *settings = next;
     prefs::broadcast(&app, &settings);
-
-    let snapshot = state.runtime();
-    if snapshot.pid != 0 {
-        if let Err(err) = control::set_process_volume(snapshot.pid, None, Some(muted)) {
-            log(&app, "warn", err);
-        }
-    }
-    let mut snapshot = state.runtime();
     snapshot.muted = muted;
-    snapshot
+    snapshot.volume = lock(&state.preview_volume).unwrap_or(settings.volume);
+    drop(settings);
+
+    if let Err(err) = control::set_process_volume(snapshot.pid, None, Some(muted)) {
+        log(&app, "warn", err);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1235,18 +1276,30 @@ const THUMBNAIL_WIDTH: i32 = 720;
 /// 主界面里那张实时壁纸预览图。
 ///
 /// 返回裸二进制：前 8 字节 = `width u32 LE` + `height u32 LE`，其后是 RGBA 像素（自上而下）。
-/// **空响应**表示「当前没有运行壁纸 / 已暂停 / 抓不到画面」——
+/// **空响应**表示「主窗口隐藏或最小化 / 当前没有运行壁纸 / 已暂停 / 抓不到画面」——
 /// 用 `PrintWindow` 抓 DirectX 独占渲染的窗口时经常只能拿到全黑，这种情况按抓不到处理，
 /// 界面显示占位而不是一块黑屏。
-#[tauri::command(async)]
-fn wallpaper_thumbnail(app: AppHandle, state: State<'_, AppState>) -> tauri::ipc::Response {
-    let (hwnd, paused) = {
+#[tauri::command]
+async fn wallpaper_thumbnail(app: AppHandle) -> tauri::ipc::Response {
+    let (hwnd, paused, preview_hwnd) = {
+        let state = app.state::<AppState>();
+        let Some(&preview_hwnd) = state.main_hwnd.get() else {
+            return tauri::ipc::Response::new(Vec::new());
+        };
+        if !desktop::is_visible_and_not_minimized(preview_hwnd) {
+            return tauri::ipc::Response::new(Vec::new());
+        }
         // 用 try_lock：万一后台扫描线程正卡在某个跨进程窗口调用上（手里还攥着 host 锁），
         // 这里宁可这一帧不抓，也不要让 IPC 线程排在锁上一起卡死。
-        match state.host.try_lock() {
-            Ok(host) => (host.hwnd(), host.state().paused),
+        let snapshot = match state.host.try_lock() {
+            Ok(host) => (
+                host.hwnd().map(|hwnd| hwnd.0 as isize),
+                host.state().paused,
+                preview_hwnd,
+            ),
             Err(_) => return tauri::ipc::Response::new(Vec::new()),
-        }
+        };
+        snapshot
     };
     // 被挂起的进程不会响应 PrintWindow，硬抓会把宿主线程一起拖住
     if paused {
@@ -1256,19 +1309,24 @@ fn wallpaper_thumbnail(app: AppHandle, state: State<'_, AppState>) -> tauri::ipc
         return tauri::ipc::Response::new(Vec::new());
     };
 
-    match desktop::capture_thumbnail_guarded(
-        hwnd.0 as isize,
-        THUMBNAIL_WIDTH,
-        Duration::from_millis(1500),
-    ) {
-        desktop::ThumbnailOutcome::Got(thumb) => {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        desktop::capture_thumbnail_guarded(
+            hwnd,
+            preview_hwnd,
+            THUMBNAIL_WIDTH,
+            Duration::from_millis(1500),
+        )
+    })
+    .await;
+    match result {
+        Ok(desktop::ThumbnailOutcome::Got(thumb)) => {
             let mut payload = Vec::with_capacity(thumb.rgba.len() + 8);
             payload.extend_from_slice(&thumb.width.to_le_bytes());
             payload.extend_from_slice(&thumb.height.to_le_bytes());
             payload.extend_from_slice(&thumb.rgba);
             tauri::ipc::Response::new(payload)
         }
-        desktop::ThumbnailOutcome::Timeout => {
+        Ok(desktop::ThumbnailOutcome::Timeout) => {
             // 这是「壁纸/宿主卡死」最常见的直接原因：抓图线程等不到窗口响应
             static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
             let mut last = lock(&LAST_WARN);
@@ -1283,7 +1341,7 @@ fn wallpaper_thumbnail(app: AppHandle, state: State<'_, AppState>) -> tauri::ipc
                     "warn",
                     format!(
                         "壁纸窗口缩略图抓取超时 1500ms（窗口可能卡死/无响应，已跳过本帧）｜ {}",
-                        desktop::window_geometry_summary(hwnd.0 as isize)
+                        desktop::window_geometry_summary(hwnd)
                     ),
                 );
             }
@@ -1723,6 +1781,13 @@ pub fn run_app() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            // 在 UI 线程取一次主窗口句柄，后台抓图直接读原生窗口状态。
+            if let Some(hwnd) = app
+                .get_webview_window("main")
+                .and_then(|window| window.hwnd().ok())
+            {
+                let _ = app.state::<AppState>().main_hwnd.set(hwnd.0 as isize);
+            }
             // 日志目录 / 心跳先就位，后面所有线程都靠它写盘
             crash::init(&handle);
 

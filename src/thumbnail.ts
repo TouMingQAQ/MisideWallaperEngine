@@ -15,8 +15,11 @@ export interface ThumbFrame {
   image: ImageData;
 }
 
-/** 轮询用的最小间隔（毫秒） */
-export const THUMB_INTERVAL_MS = 700;
+/** GDI 捕获完成后给壁纸留出的最短间隔（毫秒）。 */
+const THUMB_INTERVAL_MS = 90;
+const MAX_CAPTURE_DELAY_MS = 1_000;
+const FIRST_RETRY_DELAY_MS = 600;
+const MAX_RETRY_DELAY_MS = 3_000;
 
 function toBuffer(raw: unknown): ArrayBuffer | null {
   if (raw instanceof ArrayBuffer) return raw;
@@ -33,62 +36,79 @@ function toBuffer(raw: unknown): ArrayBuffer | null {
  * 任何异常都被吞掉——缩略图只是锦上添花，不能影响主界面。
  */
 export async function fetchThumbnail(): Promise<ThumbFrame | null> {
-  let raw: unknown;
   try {
-    raw = await invoke("wallpaper_thumbnail");
+    const buf = toBuffer(await invoke("wallpaper_thumbnail"));
+    if (!buf || buf.byteLength < 8) return null;
+
+    const view = new DataView(buf);
+    const width = view.getUint32(0, true);
+    const height = view.getUint32(4, true);
+    if (width < 2 || height < 2) return null;
+    const bytes = width * height * 4;
+    if (buf.byteLength < 8 + bytes) {
+      console.warn(
+        `[wp] thumbnail payload too short: ${buf.byteLength} < ${8 + bytes} (${width}x${height})`,
+      );
+      return null;
+    }
+
+    const rgba = new Uint8ClampedArray(buf, 8, bytes);
+    return { width, height, image: new ImageData(rgba, width, height) };
   } catch (err) {
     console.debug("[wp] wallpaper_thumbnail failed", err);
     return null;
   }
-
-  const buf = toBuffer(raw);
-  // 8 字节头都凑不齐 = 没有预览
-  if (!buf || buf.byteLength < 8) return null;
-
-  const view = new DataView(buf);
-  const width = view.getUint32(0, true);
-  const height = view.getUint32(4, true);
-  if (width < 2 || height < 2) return null;
-  const need = 8 + width * height * 4;
-  if (buf.byteLength < need) {
-    console.warn(
-      `[wp] thumbnail payload too short: ${buf.byteLength} < ${need} (${width}x${height})`,
-    );
-    return null;
-  }
-
-  const rgba = new Uint8ClampedArray(buf, 8, width * height * 4);
-  let image: ImageData;
-  try {
-    image = new ImageData(rgba, width, height);
-  } catch (err) {
-    console.warn("[wp] ImageData 构造失败", err);
-    return null;
-  }
-  return { width, height, image };
 }
 
-/** 把一帧按「等比铺满 + 留黑边」画进 canvas（canvas 的 CSS 尺寸由布局决定） */
-export function drawThumbnail(canvas: HTMLCanvasElement, frame: ThumbFrame): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+type ThumbnailSize = Pick<DOMRectReadOnly, "width" | "height">;
 
-  const dpr = window.devicePixelRatio || 1;
-  const cssW = Math.max(1, canvas.clientWidth);
-  const cssH = Math.max(1, canvas.clientHeight);
-  const pixelW = Math.max(1, Math.round(cssW * dpr));
-  const pixelH = Math.max(1, Math.round(cssH * dpr));
-  if (canvas.width !== pixelW || canvas.height !== pixelH) {
-    canvas.width = pixelW;
-    canvas.height = pixelH;
+interface ThumbnailCanvas {
+  context: CanvasRenderingContext2D;
+  size: ThumbnailSize;
+}
+
+const thumbnailCanvases = new WeakMap<HTMLCanvasElement, ThumbnailCanvas>();
+let scratchContext: CanvasRenderingContext2D | null | undefined;
+
+function prepareCanvas(
+  canvas: HTMLCanvasElement,
+  size?: ThumbnailSize,
+): CanvasRenderingContext2D | null {
+  let surface = thumbnailCanvases.get(canvas);
+  if (!surface) {
+    const context = canvas.getContext("2d");
+    if (!context) return null;
+    surface = {
+      context,
+      size: size ?? { width: canvas.clientWidth, height: canvas.clientHeight },
+    };
+    thumbnailCanvases.set(canvas, surface);
+    // 透明区域由 CSS 着色，主题切换时会立即更新黑边和空画布。
+    canvas.style.backgroundColor = "var(--bg-input, #10151c)";
+  } else if (size) {
+    surface.size = size;
   }
 
-  // 背景（letterbox 的"黑边"）由 CSS 变量控制，跟随深浅色主题
-  const css = getComputedStyle(document.documentElement);
-  const bg = css.getPropertyValue("--bg-input").trim() || "#10151c";
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, pixelW, pixelH);
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(surface.size.width * dpr));
+  const height = Math.max(1, Math.round(surface.size.height * dpr));
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  return surface.context;
+}
+
+/** 等比缩放缩略图，布局变化时可传入 ResizeObserver 的 contentRect。 */
+export function drawThumbnail(
+  canvas: HTMLCanvasElement,
+  frame: ThumbFrame,
+  size?: ThumbnailSize,
+): void {
+  const ctx = prepareCanvas(canvas, size);
+  if (!ctx) return;
+
+  const pixelW = canvas.width;
+  const pixelH = canvas.height;
+  ctx.clearRect(0, 0, pixelW, pixelH);
 
   const scale = Math.min(pixelW / frame.width, pixelH / frame.height);
   const drawW = Math.max(1, Math.floor(frame.width * scale));
@@ -101,34 +121,30 @@ export function drawThumbnail(canvas: HTMLCanvasElement, frame: ThumbFrame): voi
     ctx.putImageData(frame.image, dx, dy);
     return;
   }
-  // 先把原图放到一个临时 canvas，再 drawImage 缩放，避免逐像素插值
-  const tmp = document.createElement("canvas");
-  tmp.width = frame.width;
-  tmp.height = frame.height;
-  const tmpCtx = tmp.getContext("2d");
-  if (!tmpCtx) {
+  // 共用一张暂存画布，尺寸只在捕获源变化时调整。
+  if (scratchContext === undefined) {
+    scratchContext = document.createElement("canvas").getContext("2d");
+  }
+  if (!scratchContext) {
     ctx.putImageData(frame.image, dx, dy);
     return;
   }
-  tmpCtx.putImageData(frame.image, 0, 0);
+  const scratch = scratchContext.canvas;
+  if (scratch.width !== frame.width) scratch.width = frame.width;
+  if (scratch.height !== frame.height) scratch.height = frame.height;
+  scratchContext.putImageData(frame.image, 0, 0);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "medium";
-  ctx.drawImage(tmp, dx, dy, drawW, drawH);
+  ctx.drawImage(scratch, dx, dy, drawW, drawH);
 }
 
 /** 清空 canvas（切到占位状态时用） */
-export function clearThumbnail(canvas: HTMLCanvasElement): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const css = getComputedStyle(document.documentElement);
-  const bg = css.getPropertyValue("--bg-input").trim() || "#10151c";
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+export function clearThumbnail(canvas: HTMLCanvasElement, size?: ThumbnailSize): void {
+  prepareCanvas(canvas, size)?.clearRect(0, 0, canvas.width, canvas.height);
 }
 
 /**
- * 轮询控制器：`start()` 才会每 700ms 抓一帧，`stop()` 立刻停。
+ * 轮询控制器：`start()` 请求首帧，后续按耗时和失败次数调整间隔。
  * 页面不可见 / 未运行 / 已暂停时由调用方保证不会 start。
  */
 export interface ThumbnailSource {
@@ -145,39 +161,73 @@ export function createThumbnailSource(
   let timer = 0;
   let active = false;
   let inFlight = false;
+  let generation = 0;
+  let pending = false;
+  let retryDelay = 0;
 
-  const tick = async (): Promise<void> => {
+  function clearTimer(): void {
+    if (timer === 0) return;
+    window.clearTimeout(timer);
+    timer = 0;
+  }
+
+  async function tick(): Promise<void> {
     if (!active || inFlight) return;
     inFlight = true;
+    pending = false;
+    const requestedGeneration = generation;
+    const started = performance.now();
+    let delay = THUMB_INTERVAL_MS;
     try {
       const frame = await fetchThumbnail();
-      if (!active) return;
-      if (frame) onFrame(frame);
-      else onMiss();
+      if (requestedGeneration !== generation) return;
+      if (frame) {
+        retryDelay = 0;
+        // 同步的原生捕获越慢，留给壁纸和桌面合成的时间越长。
+        delay = Math.max(delay, Math.min(MAX_CAPTURE_DELAY_MS, (performance.now() - started) * 2));
+        onFrame(frame);
+      } else {
+        retryDelay = retryDelay === 0
+          ? FIRST_RETRY_DELAY_MS
+          : Math.min(MAX_RETRY_DELAY_MS, retryDelay * 2);
+        delay = retryDelay;
+        onMiss();
+      }
     } catch (err) {
-      // fetchThumbnail 自己已经兜底，这里只是最后一道保险
       console.debug("[wp] thumbnail tick failed", err);
-      onMiss();
     } finally {
       inFlight = false;
+      if (active) {
+        if (pending) {
+          void tick();
+        } else {
+          timer = window.setTimeout(() => {
+            timer = 0;
+            void tick();
+          }, delay);
+        }
+      }
     }
-  };
+  }
 
   return {
     start(): void {
       if (active) return;
       active = true;
+      pending = true;
       void tick();
-      timer = window.setInterval(() => void tick(), THUMB_INTERVAL_MS);
     },
     stop(): void {
       active = false;
-      if (timer !== 0) {
-        window.clearInterval(timer);
-        timer = 0;
-      }
+      generation += 1;
+      pending = false;
+      retryDelay = 0;
+      clearTimer();
     },
     request(): void {
+      if (!active) return;
+      clearTimer();
+      pending = true;
       void tick();
     },
   };

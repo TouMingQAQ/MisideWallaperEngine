@@ -1,376 +1,385 @@
-/**
- * src/visualizer.ts
- * 音频可视化两大块：
- *  1. 频谱 —— 128 柱对数频率（20Hz → Nyquist）+ 峰顶保持线；
- *  2. 波形 —— `waveform` 里 128 组交错 (min, max) 画成的峰谷包络。
- * 另有 RMS / 峰值电平表、低中高三条小电平条、BPM 徽标与节拍闪烁描边。
- *
- * 只在收到新的音频帧时重绘（后端已限流 ≤30fps），空闲 IDLE_MS 后自然衰减归零。
- * 两个 canvas 各自用 devicePixelRatio + ResizeObserver 处理清晰度与尺寸。
- */
 import type { AudioFramePayload } from "./api";
-import { t } from "./i18n";
+import { getSettings, subscribeSettings, t } from "./state";
 import { clamp, h } from "./ui";
 
 export interface Visualizer {
-  /** 挂到页面上（一个 flex column：频谱 + 波形 + 电平表） */
   element: HTMLElement;
-  /** 把一帧数据压进缓冲区（只记录，下一帧 requestAnimationFrame 绘制） */
   push(frame: AudioFramePayload): void;
-  /** 清掉数据（例如关闭音频时） */
   reset(): void;
-  /** 语言切换后重刷所有文案 */
   refreshTexts(): void;
 }
 
-const BAR_COUNT = 128;
-/** waveform 是 128 组 (min, max) = 256 个数 */
+const SPECTRUM_BINS = 128;
+const BAR_COUNT = 56;
 const WAVE_PAIRS = 128;
 const IDLE_MS = 1500;
-/** 整体增益，让普通音乐音量下柱子也看得见 */
-const VISUAL_GAIN = 1.35;
+const METER_INTERVAL_MS = 125;
+const IDLE_PAINT_MS = 32;
+const PLOT_FONT = '10px "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif';
 
 interface Meter {
+  wrap: HTMLElement;
   fill: HTMLElement;
   value: HTMLElement;
+  label: HTMLElement;
+  level: number;
+  displayed: number;
 }
 
-interface MeterParts {
-  wrap: HTMLElement;
-  meter: Meter;
-  labelEl: HTMLElement;
-}
-
-function makeMeter(label: string, cls = ""): MeterParts {
+function makeMeter(cls = ""): Meter {
   const fill = h("div", { cls: `meter__fill ${cls}`.trim() });
   const track = h("div", { cls: "meter__track" }, fill);
   const value = h("span", { cls: "mono", text: "0.00" });
-  const labelEl = h("span", { text: label });
-  const wrap = h("div", { cls: "meter" }, labelEl, track, value);
-  return { wrap, meter: { fill, value }, labelEl };
+  const label = h("span");
+  const wrap = h("div", { cls: "meter" }, label, track, value);
+  return { wrap, fill, value, label, level: 0, displayed: -1 };
+}
+
+function makePlot(cls: string) {
+  const canvas = h("canvas", { cls });
+  return { canvas, ctx: canvas.getContext("2d"), width: 0, height: 0, dpr: 0 };
+}
+
+type Plot = ReturnType<typeof makePlot>;
+
+function fitPlot(plot: Plot, dpr: number): void {
+  const pixelWidth = Math.max(1, Math.round(plot.width * dpr));
+  const pixelHeight = Math.max(1, Math.round(plot.height * dpr));
+  if (plot.canvas.width !== pixelWidth) plot.canvas.width = pixelWidth;
+  if (plot.canvas.height !== pixelHeight) plot.canvas.height = pixelHeight;
+  plot.ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+  plot.dpr = dpr;
+}
+
+function readColors() {
+  const css = getComputedStyle(document.documentElement);
+  return {
+    accent: css.getPropertyValue("--accent").trim() || "#4c8dff",
+    violet: css.getPropertyValue("--accent-violet").trim() || "#a78bfa",
+    grid: css.getPropertyValue("--border").trim() || "#262d39",
+    text: css.getPropertyValue("--text-mute").trim() || "#6d7788",
+  };
 }
 
 export function createVisualizer(): Visualizer {
-  /* ---------------- 结构 ---------------- */
+  const spectrumPlot = makePlot("viz__spectrum");
+  const wavePlot = makePlot("viz__wave");
+  const rms = makeMeter();
+  const peak = makeMeter("meter__fill--peak");
+  const bass = makeMeter();
+  const mid = makeMeter();
+  const treble = makeMeter();
+  const meters = [bass, mid, treble];
+  const beatLabel = h("span");
+  const beatEl = h("span", { cls: "beat" }, h("span", { cls: "beat__dot" }), beatLabel);
+  const bpmEl = h("span", { cls: "badge" });
+  const hint = h("div", { cls: "muted" });
+  const meterRow = h("div", { cls: "viz__summary" }, ...meters.map((meter) => meter.wrap));
+  const rhythm = h("div", { cls: "viz__meters" }, beatEl, bpmEl);
+  const detailsLabel = h("summary");
+  const details = h("details", { cls: "viz__details" }, detailsLabel, h("div", { cls: "viz__meters" }, rms.wrap, peak.wrap));
+  const element = h("div", { cls: "viz" }, spectrumPlot.canvas, wavePlot.canvas, meterRow, rhythm, details, hint);
 
-  const spectrumCanvas = h("canvas", { cls: "viz__spectrum" });
-  const spectrumCtx = spectrumCanvas.getContext("2d");
-  const waveCanvas = h("canvas", { cls: "viz__wave" });
-  const waveCtx = waveCanvas.getContext("2d");
-
-  const rmsMeter = makeMeter(t("audio.rms"));
-  const peakMeter = makeMeter(t("audio.peak"), "meter__fill--peak");
-  const bassMeter = makeMeter(t("audio.bass"));
-  const midMeter = makeMeter(t("audio.mid"));
-  const trebleMeter = makeMeter(t("audio.treble"));
-
-  const beatDot = h("span", { cls: "beat__dot" });
-  const beatLabel = h("span", { text: t("audio.beat") });
-  const beatEl = h("span", { cls: "beat" }, beatDot, beatLabel);
-  const bpmEl = h("span", { cls: "badge", text: t("audio.bpmUnknown") });
-
-  const hint = h("div", { cls: "muted", text: t("audio.noFrame") });
-
-  const meters = h(
-    "div",
-    { cls: "viz__meters" },
-    rmsMeter.wrap,
-    peakMeter.wrap,
-    bassMeter.wrap,
-    midMeter.wrap,
-    trebleMeter.wrap,
-    beatEl,
-    bpmEl,
-  );
-
-  const element = h("div", { cls: "viz" }, spectrumCanvas, waveCanvas, meters, hint);
-
-  /* ---------------- 数据缓冲 ---------------- */
-
-  let spectrum: number[] = new Array<number>(BAR_COUNT).fill(0);
-  let displayed: number[] = new Array<number>(BAR_COUNT).fill(0);
-  let peakHold: number[] = new Array<number>(BAR_COUNT).fill(0);
-  /** 交错 min/max，已归一到 -1..1 */
-  let wave: number[] = new Array<number>(WAVE_PAIRS * 2).fill(0);
-  let rms = 0;
-  let peak = 0;
-  let bass = 0;
-  let mid = 0;
-  let treble = 0;
-  let bpm = 0;
-  let lastFrameAt = 0;
+  const spectrum = new Float32Array(BAR_COUNT);
+  const displayed = new Float32Array(BAR_COUNT);
+  const peaks = new Float32Array(BAR_COUNT);
+  const wave = new Float32Array(WAVE_PAIRS * 2);
+  let colors = readColors();
+  let spectrumFill: CanvasGradient | null = null;
+  let spectrumGrid = new Path2D();
+  let waveLabel = "";
+  let audioEnabled = getSettings().audioEnabled;
+  let lastFrameAt = -Infinity;
+  let lastMeterAt = -Infinity;
   let beatUntil = 0;
-  let hasFrame = false;
+  let bpm = 0;
+  let shownBpm = -1;
+  let wasIdle = true;
+  let wasBeat = false;
+  let framePending = false;
+  let plotsDirty = true;
+  let metersDirty = true;
+  let moving = false;
   let rafId = 0;
+  let wakeTimer: number | null = null;
+  let wakeAt = Infinity;
 
-  const spectrumSize = { w: 0, h: 0 };
-  const waveSize = { w: 0, h: 0 };
-
-  function fitCanvas(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D | null, size: { w: number; h: number }): void {
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(1, Math.floor(rect.width));
-    const cssH = Math.max(1, Math.floor(rect.height));
-    size.w = cssW;
-    size.h = cssH;
-    const pixelW = Math.max(1, Math.floor(cssW * dpr));
-    const pixelH = Math.max(1, Math.floor(cssH * dpr));
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
+  function rebuildSpectrum(): void {
+    const { ctx, width, height } = spectrumPlot;
+    if (!ctx || width === 0 || height === 0) return;
+    spectrumFill = ctx.createLinearGradient(0, 0, width, 0);
+    spectrumFill.addColorStop(0, colors.accent);
+    spectrumFill.addColorStop(1, colors.violet);
+    spectrumGrid = new Path2D();
+    const usable = Math.max(0, height - 16);
+    for (let row = 1; row <= 4; row += 1) {
+      const y = Math.round(8 + usable * row / 4) + 0.5;
+      spectrumGrid.moveTo(8, y);
+      spectrumGrid.lineTo(width - 8, y);
     }
-    ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  function cssVar(name: string, fallback: string): string {
-    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return v || fallback;
-  }
+  function drawSpectrum(beat: boolean): void {
+    const { ctx, width, height } = spectrumPlot;
+    if (!ctx || !width || !height) return;
+    ctx.clearRect(0, 0, width, height);
+    ctx.strokeStyle = colors.grid;
+    ctx.globalAlpha = 0.6;
+    ctx.lineWidth = 1;
+    ctx.stroke(spectrumGrid);
+    ctx.globalAlpha = 1;
 
-  /** 铺底色：先把变换重置为单位矩阵，避免 dpr 缩放把填充区域算错 */
-  function clearCanvas(
-    canvas: HTMLCanvasElement,
-    ctx: CanvasRenderingContext2D,
-    bg: string,
-  ): void {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    const dpr = window.devicePixelRatio || 1;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-
-  function drawSpectrum(now: number, idle: boolean, plotH: number, accent: string, grid: string, textDim: string): void {
-    if (!spectrumCtx) return;
-    const width = spectrumSize.w;
-    const height = spectrumSize.h;
-    spectrumCtx.clearRect(0, 0, width, height);
-
-    const padTop = 8;
-    const padBottom = 16;
-    const usable = Math.max(10, height - padTop - padBottom);
-
-    spectrumCtx.strokeStyle = grid;
-    spectrumCtx.lineWidth = 1;
-    for (let g = 1; g <= 3; g += 1) {
-      const y = padTop + (usable * g) / 4;
-      spectrumCtx.beginPath();
-      spectrumCtx.moveTo(0, y);
-      spectrumCtx.lineTo(width, y);
-      spectrumCtx.stroke();
-    }
-
-    // 柱高按可用高度的比例缩放，撑满就算 plotH 比 usable 大也只会更满
-    const scaleH = Math.max(usable, plotH * 0.86);
-    const gap = 1;
-    const barW = Math.max(1, (width - (BAR_COUNT - 1) * gap) / BAR_COUNT);
+    const bottom = height - 8;
+    const usable = Math.max(0, bottom - 8);
+    const step = Math.max(0, width - 16) / BAR_COUNT;
+    const barWidth = step - Math.min(3, step * 0.4);
+    ctx.fillStyle = spectrumFill ?? colors.accent;
+    ctx.beginPath();
     for (let i = 0; i < BAR_COUNT; i += 1) {
-      const v = clamp((displayed[i] ?? 0) / 255, 0, 1);
-      const barH = Math.max(v > 0.001 ? 2 : 0, v * scaleH * VISUAL_GAIN);
-      const x = i * (barW + gap);
-      const y = padTop + usable - Math.min(barH, usable);
-      const ratio = i / (BAR_COUNT - 1);
-      spectrumCtx.globalAlpha = 0.45 + 0.55 * (1 - ratio);
-      spectrumCtx.fillStyle = accent;
-      spectrumCtx.fillRect(x, y, barW, Math.min(barH, usable));
-
-      const holdV = clamp((peakHold[i] ?? 0) / 255, 0, 1);
-      if (holdV > 0.02) {
-        spectrumCtx.globalAlpha = 0.9;
-        spectrumCtx.fillStyle = textDim;
-        spectrumCtx.fillRect(x, padTop + usable - holdV * scaleH * VISUAL_GAIN - 2, barW, 1.5);
-      }
+      if (displayed[i] < 0.003) continue;
+      const barHeight = Math.min(usable, Math.max(2, displayed[i] * usable * 1.35));
+      ctx.roundRect(8 + i * step, bottom - barHeight, barWidth, barHeight, Math.min(3, barWidth / 2));
     }
-    spectrumCtx.globalAlpha = 1;
+    ctx.fill();
 
-    // 频率轴标注
-    spectrumCtx.fillStyle = textDim;
-    spectrumCtx.font = '10px "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif';
-    spectrumCtx.textBaseline = "bottom";
-    spectrumCtx.textAlign = "left";
-    spectrumCtx.fillText("20 Hz", 2, height - 3);
-    spectrumCtx.textAlign = "right";
-    spectrumCtx.fillText("Nyquist", width - 2, height - 3);
+    ctx.beginPath();
+    for (let i = 0; i < BAR_COUNT; i += 1) {
+      if (peaks[i] < 0.04) continue;
+      const top = bottom - Math.min(usable, peaks[i] * usable * 1.35 + 2);
+      ctx.rect(8 + i * step, top, barWidth, 1);
+    }
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = colors.text;
+    ctx.fill();
+    ctx.globalAlpha = 1;
 
-    if (!idle && now < beatUntil) {
-      spectrumCtx.fillStyle = cssVar("--accent-soft", "rgba(76,141,255,0.14)");
-      spectrumCtx.fillRect(0, 0, width, height);
-      spectrumCtx.strokeStyle = accent;
-      spectrumCtx.lineWidth = 2;
-      spectrumCtx.strokeRect(1, 1, width - 2, height - 2);
+    if (beat) {
+      ctx.strokeStyle = spectrumFill ?? colors.accent;
+      ctx.globalAlpha = 0.55;
+      ctx.beginPath();
+      ctx.roundRect(1, 1, Math.max(0, width - 2), Math.max(0, height - 2), 6);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
     }
   }
 
-  function drawWave(idle: boolean, accent: string, grid: string, textDim: string): void {
-    if (!waveCtx) return;
-    const width = waveSize.w;
-    const height = waveSize.h;
-    waveCtx.clearRect(0, 0, width, height);
-
-    const mid = height / 2;
-    waveCtx.strokeStyle = grid;
-    waveCtx.lineWidth = 1;
-    waveCtx.beginPath();
-    waveCtx.moveTo(0, mid);
-    waveCtx.lineTo(width, mid);
-    waveCtx.stroke();
-
+  function drawWave(idle: boolean): void {
+    const { ctx, width, height } = wavePlot;
+    if (!ctx || !width || !height) return;
+    ctx.clearRect(0, 0, width, height);
+    const center = height / 2;
+    ctx.strokeStyle = colors.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, center);
+    ctx.lineTo(width, center);
+    ctx.stroke();
     if (idle) return;
 
     const step = width / WAVE_PAIRS;
-    const amp = Math.max(2, height / 2 - 3);
-    waveCtx.strokeStyle = accent;
-    waveCtx.globalAlpha = 0.85;
-    waveCtx.lineWidth = Math.max(1, Math.min(2, step * 0.8));
-    waveCtx.beginPath();
+    const amplitude = Math.max(2, center - 5);
+    ctx.strokeStyle = colors.accent;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = clamp(step * 0.8, 1, 2);
+    ctx.beginPath();
     for (let i = 0; i < WAVE_PAIRS; i += 1) {
-      const min = clamp(wave[i * 2] ?? 0, -1, 1);
-      const max = clamp(wave[i * 2 + 1] ?? 0, -1, 1);
-      const x = i * step + step / 2;
-      waveCtx.moveTo(x, mid - max * amp);
-      waveCtx.lineTo(x, mid - min * amp);
+      const x = (i + 0.5) * step;
+      ctx.moveTo(x, center - wave[i * 2 + 1] * amplitude);
+      ctx.lineTo(x, center - wave[i * 2] * amplitude);
     }
-    waveCtx.stroke();
-    waveCtx.globalAlpha = 1;
-
-    waveCtx.fillStyle = textDim;
-    waveCtx.font = '10px "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif';
-    waveCtx.textBaseline = "bottom";
-    waveCtx.textAlign = "left";
-    waveCtx.fillText(t("audio.waveform"), 4, height - 3);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = colors.text;
+    ctx.font = PLOT_FONT;
+    ctx.textBaseline = "bottom";
+    ctx.fillText(waveLabel, 8, height - 3);
   }
 
-  function draw(): void {
+  function drawMeter(meter: Meter, idle: boolean): void {
+    const percent = idle ? 0 : Math.round(meter.level * 100);
+    if (percent === meter.displayed) return;
+    meter.displayed = percent;
+    meter.fill.style.width = `${percent}%`;
+    meter.value.textContent = (percent / 100).toFixed(2);
+  }
+
+  function drawMeters(idle: boolean): void {
+    for (const meter of meters) drawMeter(meter, idle);
+    if (details.open) {
+      drawMeter(rms, idle);
+      drawMeter(peak, idle);
+    }
+    const nextBpm = idle ? 0 : bpm;
+    if (shownBpm !== nextBpm) {
+      shownBpm = nextBpm;
+      bpmEl.textContent = nextBpm > 0 ? t("audio.bpm", [String(nextBpm)]) : t("audio.bpmUnknown");
+    }
+  }
+
+  function scheduleWake(at: number): void {
+    if (!Number.isFinite(at) || at >= wakeAt) return;
+    if (wakeTimer !== null) window.clearTimeout(wakeTimer);
+    wakeAt = at;
+    wakeTimer = window.setTimeout(() => {
+      wakeAt = Infinity;
+      wakeTimer = null;
+      kick();
+    }, Math.max(1, Math.ceil(at - performance.now())));
+  }
+
+  function paint(): void {
     rafId = 0;
-    if (spectrumSize.w === 0) fitCanvas(spectrumCanvas, spectrumCtx, spectrumSize);
-    if (waveSize.w === 0) fitCanvas(waveCanvas, waveCtx, waveSize);
-
     const now = performance.now();
-    const idle = !hasFrame || now - lastFrameAt > IDLE_MS;
-    const target = idle ? new Array<number>(BAR_COUNT).fill(0) : spectrum;
-
-    // 柱体平滑：上升快、回落慢
-    for (let i = 0; i < BAR_COUNT; i += 1) {
-      const want = target[i] ?? 0;
-      const prev = displayed[i] ?? 0;
-      displayed[i] = want > prev ? want : prev * 0.86 + want * 0.14;
-      peakHold[i] = Math.max((peakHold[i] ?? 0) * 0.94, displayed[i] ?? 0);
+    const idleAt = lastFrameAt + IDLE_MS;
+    const idle = now >= idleAt;
+    const beat = !idle && now < beatUntil;
+    const idleChanged = wasIdle !== idle;
+    const beatChanged = wasBeat !== beat;
+    const dpr = window.devicePixelRatio || 1;
+    if (plotsDirty || spectrumPlot.dpr !== dpr || wavePlot.dpr !== dpr) {
+      fitPlot(spectrumPlot, dpr);
+      fitPlot(wavePlot, dpr);
+      rebuildSpectrum();
+      plotsDirty = true;
     }
+
+    if (framePending || idleChanged || (idle && moving)) {
+      moving = false;
+      for (let i = 0; i < BAR_COUNT; i += 1) {
+        const wanted = idle ? 0 : spectrum[i];
+        const previous = displayed[i];
+        displayed[i] = wanted > previous ? wanted : previous * (idle ? 0.66 : 0.8) + wanted * 0.2;
+        peaks[i] = Math.max(peaks[i] * (idle ? 0.64 : 0.91), displayed[i]);
+        moving ||= displayed[i] >= 0.003 || peaks[i] >= 0.04;
+      }
+      drawSpectrum(beat);
+    } else if (plotsDirty || beatChanged) {
+      drawSpectrum(beat);
+    }
+    if (framePending || plotsDirty || idleChanged) drawWave(idle);
+    if (beatChanged) beatEl.classList.toggle("is-hit", beat);
+    if (idleChanged) hint.hidden = !idle;
+    if (idleChanged || (metersDirty && now - lastMeterAt >= METER_INTERVAL_MS)) {
+      drawMeters(idle);
+      lastMeterAt = now;
+      metersDirty = false;
+    }
+
+    framePending = false;
+    plotsDirty = false;
+    wasIdle = idle;
+    wasBeat = beat;
     if (idle) {
-      // 慢慢把波形收平
-      for (let i = 0; i < wave.length; i += 1) wave[i] = (wave[i] ?? 0) * 0.8;
+      if (moving) scheduleWake(now + IDLE_PAINT_MS);
+    } else {
+      scheduleWake(Math.min(idleAt, beat ? beatUntil : Infinity, metersDirty ? lastMeterAt + METER_INTERVAL_MS : Infinity));
     }
-
-    const bg = cssVar("--bg-input", "#10151c");
-    const grid = cssVar("--border-soft", "#1e242e");
-    const accent = cssVar("--accent", "#4c8dff");
-    const textDim = cssVar("--text-mute", "#6d7788");
-
-    if (spectrumCtx) {
-      clearCanvas(spectrumCanvas, spectrumCtx, bg);
-    }
-    drawSpectrum(now, idle, spectrumSize.h, accent, grid, textDim);
-
-    if (waveCtx) {
-      clearCanvas(waveCanvas, waveCtx, bg);
-    }
-    drawWave(idle, accent, grid, textDim);
-
-    // 电平表
-    const eRms = idle ? 0 : rms;
-    const ePeak = idle ? 0 : peak;
-    rmsMeter.meter.fill.style.width = `${(clamp(eRms, 0, 1) * 100).toFixed(1)}%`;
-    rmsMeter.meter.value.textContent = eRms.toFixed(2);
-    peakMeter.meter.fill.style.width = `${(clamp(ePeak, 0, 1) * 100).toFixed(1)}%`;
-    peakMeter.meter.value.textContent = ePeak.toFixed(2);
-
-    const bands: Array<[Meter, number]> = [
-      [bassMeter.meter, idle ? 0 : bass],
-      [midMeter.meter, idle ? 0 : mid],
-      [trebleMeter.meter, idle ? 0 : treble],
-    ];
-    for (const [meter, v] of bands) {
-      meter.fill.style.width = `${(clamp(v, 0, 1) * 100).toFixed(1)}%`;
-      meter.value.textContent = v.toFixed(2);
-    }
-
-    beatEl.classList.toggle("is-hit", !idle && now < beatUntil);
-    bpmEl.textContent = !idle && bpm > 0 ? t("audio.bpm", [bpm.toFixed(0)]) : t("audio.bpmUnknown");
-    hint.hidden = hasFrame;
-
-    // 还有东西在动就继续画
-    const moving = displayed.some((v) => v > 0.5) || wave.some((v) => Math.abs(v) > 0.02);
-    if (!idle || moving) rafId = window.requestAnimationFrame(draw);
   }
 
   function kick(): void {
-    if (rafId === 0) rafId = window.requestAnimationFrame(draw);
+    if (rafId === 0) rafId = window.requestAnimationFrame(paint);
   }
 
-  const observer = new ResizeObserver(() => {
-    fitCanvas(spectrumCanvas, spectrumCtx, spectrumSize);
-    fitCanvas(waveCanvas, waveCtx, waveSize);
+  const observer = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const plot = entry.target === spectrumPlot.canvas ? spectrumPlot : wavePlot;
+      plot.width = Math.floor(entry.contentRect.width);
+      plot.height = Math.floor(entry.contentRect.height);
+    }
+    plotsDirty = true;
     kick();
   });
-  observer.observe(spectrumCanvas);
-  observer.observe(waveCanvas);
+  observer.observe(spectrumPlot.canvas);
+  observer.observe(wavePlot.canvas);
+  details.addEventListener("toggle", () => {
+    if (!details.open) return;
+    const idle = performance.now() >= lastFrameAt + IDLE_MS;
+    drawMeter(rms, idle);
+    drawMeter(peak, idle);
+  });
+  window.addEventListener("resize", kick);
+  new MutationObserver(() => {
+    colors = readColors();
+    plotsDirty = true;
+    kick();
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+  function updateHint(): void {
+    hint.textContent = t(audioEnabled ? "dash.audioWaiting" : "dash.audioOff");
+  }
 
   function refreshTexts(): void {
-    rmsMeter.labelEl.textContent = t("audio.rms");
-    peakMeter.labelEl.textContent = t("audio.peak");
-    bassMeter.labelEl.textContent = t("audio.bass");
-    midMeter.labelEl.textContent = t("audio.mid");
-    trebleMeter.labelEl.textContent = t("audio.treble");
+    rms.label.textContent = t("audio.rms");
+    peak.label.textContent = t("audio.peak");
+    bass.label.textContent = t("audio.bass");
+    mid.label.textContent = t("audio.mid");
+    treble.label.textContent = t("audio.treble");
     beatLabel.textContent = t("audio.beat");
-    hint.textContent = t("audio.noFrame");
-    bpmEl.textContent = bpm > 0 ? t("audio.bpm", [bpm.toFixed(0)]) : t("audio.bpmUnknown");
+    detailsLabel.textContent = t("dash.audioDetails");
+    waveLabel = t("audio.waveform");
+    updateHint();
+    shownBpm = -1;
+    lastMeterAt = -Infinity;
+    metersDirty = true;
+    plotsDirty = true;
     kick();
   }
 
+  function reset(): void {
+    lastFrameAt = -Infinity;
+    beatUntil = 0;
+    spectrum.fill(0);
+    displayed.fill(0);
+    peaks.fill(0);
+    wave.fill(0);
+    moving = false;
+    plotsDirty = true;
+    kick();
+  }
+
+  subscribeSettings(() => {
+    const enabled = getSettings().audioEnabled;
+    if (audioEnabled === enabled) return;
+    audioEnabled = enabled;
+    updateHint();
+    if (!enabled) reset();
+  });
   refreshTexts();
 
   return {
     element,
     push(frame: AudioFramePayload): void {
-      hasFrame = true;
+      if (!audioEnabled || (!spectrumPlot.width && !wavePlot.width)) return;
       lastFrameAt = performance.now();
-
       if (Array.isArray(frame.spectrum)) {
-        spectrum = new Array<number>(BAR_COUNT).fill(0);
-        const n = Math.min(BAR_COUNT, frame.spectrum.length);
-        for (let i = 0; i < n; i += 1) {
-          const v = Number(frame.spectrum[i]);
-          spectrum[i] = Number.isFinite(v) ? clamp(v, 0, 255) : 0;
+        // 将相邻的对数频带合为一柱，窄峰可保留在新的柱宽里。
+        for (let i = 0; i < BAR_COUNT; i += 1) {
+          const from = Math.floor(i * SPECTRUM_BINS / BAR_COUNT);
+          const end = Math.floor((i + 1) * SPECTRUM_BINS / BAR_COUNT);
+          let level = 0;
+          for (let bin = from; bin < end; bin += 1) {
+            level = Math.max(level, Number(frame.spectrum[bin]) || 0);
+          }
+          spectrum[i] = clamp(level / 255, 0, 1);
         }
       }
-
       if (Array.isArray(frame.waveform)) {
-        const next = new Array<number>(WAVE_PAIRS * 2).fill(0);
-        const n = Math.min(next.length, frame.waveform.length);
-        for (let i = 0; i < n; i += 1) {
-          const v = Number(frame.waveform[i]);
-          next[i] = Number.isFinite(v) ? clamp(v / 127, -1, 1) : 0;
+        for (let i = 0; i < wave.length; i += 1) {
+          wave[i] = clamp((Number(frame.waveform[i]) || 0) / 127, -1, 1);
         }
-        wave = next;
       }
-
-      rms = clamp(Number(frame.rms) || 0, 0, 1);
-      peak = clamp(Number(frame.peak) || 0, 0, 1);
-      bass = clamp(Number(frame.bass) || 0, 0, 1);
-      mid = clamp(Number(frame.mid) || 0, 0, 1);
-      treble = clamp(Number(frame.treble) || 0, 0, 1);
-      bpm = Number(frame.bpm) || 0;
-      if ((Number(frame.beat) || 0) >= 0.5) beatUntil = performance.now() + 110;
+      rms.level = clamp(Number(frame.rms) || 0, 0, 1);
+      peak.level = clamp(Number(frame.peak) || 0, 0, 1);
+      bass.level = clamp(Number(frame.bass) || 0, 0, 1);
+      mid.level = clamp(Number(frame.mid) || 0, 0, 1);
+      treble.level = clamp(Number(frame.treble) || 0, 0, 1);
+      bpm = Math.round(Number(frame.bpm) || 0);
+      if (Number(frame.beat) >= 0.5) beatUntil = lastFrameAt + 110;
+      framePending = true;
+      metersDirty = true;
       kick();
     },
-    reset(): void {
-      hasFrame = false;
-      spectrum = new Array<number>(BAR_COUNT).fill(0);
-      wave = new Array<number>(WAVE_PAIRS * 2).fill(0);
-      lastFrameAt = 0;
-      beatUntil = 0;
-      kick();
-    },
+    reset,
     refreshTexts,
   };
 }

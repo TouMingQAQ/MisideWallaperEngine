@@ -90,7 +90,7 @@
     { "key": "beat", "value": "1", "locked": true },
     { "key": "costume", "value": "random", "locked": false }
   ],
-  "reportPort": 47811,
+  "reportPort": 0,
   "screen": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
   "source": { "pid": 32440, "process": "cloudmusic.exe" }
 }
@@ -106,7 +106,7 @@
 | `language` | string | `zh-CN` / `en-US` |
 | `audioGain` | number | 采集增益 0.1–4（已作用在数值上，这里只是告知） |
 | `params` | array | **自定义参数**，见 §2.4；缺字段 = 保持上一次的值 |
-| `reportPort` | number | 宿主接收**参数上报**的 UDP 端口（§2.5），`0` = 上报通道关闭 |
+| `reportPort` | number | 桌面端固定发送 `0`，关闭参数上报。§2.5 仅记录旧版协议 |
 | `screen` | object | 壁纸窗口的屏幕位置与尺寸（像素） |
 | `source` | object | 当前采集的进程 `pid` 与 `process`（小写进程名，可能为空） |
 
@@ -180,7 +180,8 @@
 
 | 键 | 默认值 | 默认锁定 | 语义（由壁纸端实现） |
 | --- | --- | --- | --- |
-| `beat` | `"1"` | ✅ **锁定** | 是否允许节拍驱动壁纸行为（`"0"` = 关）。锁定是为了防止误关掉整条节奏链路 |
+| `beat` | `"1"` | ✅ **锁定** | 兼容旧壁纸，固定开启。点头由 `nodEnabled` 控制 |
+| `background` | `"0"` | ⬜ 不锁定 | 与安卓一致，0 跟随节日、1 经典、2 万圣节、3 圣诞节。未设置时由壁纸端采用默认值 |
 | `costume` | `"random"` | ⬜ 不锁定 | 米塔服装：`random` = 随机换一套，否则是服装的存档名（如 `original` / `HellVamp`） |
 
 > **键名匹配统一大小写不敏感**，所以手写成 `BEAT` 也能工作

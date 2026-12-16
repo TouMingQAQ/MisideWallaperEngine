@@ -18,11 +18,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC,
-    ScreenToClient, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, HDC,
+    HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -44,15 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME,
 };
 
-// `windows` crate 把 `PrintWindow` 的元数据归到了 `Win32::Storage::Xps` 下（元数据归类如此），
-// 为了一个符号去打开整个 Xps feature 不划算 —— 它本来就是 user32 的导出，自己声明即可。
-#[link(name = "user32")]
-extern "system" {
-    fn PrintWindow(hwnd: HWND, hdc: HDC, nflags: u32) -> BOOL;
-}
-
-/// `PRINT_WINDOW_FLAGS` 的取值：让 DirectComposition 的内容也参与绘制。
-const PW_RENDERFULLCONTENT: u32 = 2;
+mod thumbnail;
+pub use thumbnail::{capture_thumbnail_guarded, ThumbnailOutcome};
 
 /// 让 Progman 生成 WorkerW 的私有消息。
 const WM_SPAWN_WORKER: u32 = 0x052C;
@@ -1205,190 +1195,16 @@ pub fn is_alive(hwnd: isize) -> bool {
     !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
+/// 直接读取原生窗口的可见与最小化状态。
+pub(crate) fn is_visible_and_not_minimized(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as *mut c_void);
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
 /// `last_error` 只在调试时用得上，单独留个引用避免死代码告警淹没真正的警告。
 #[allow(dead_code)]
 pub fn last_win32_error(context: &str) -> String {
     last_error(context)
-}
-
-/* ------------------------------------------------------- 壁纸实时缩略图 */
-
-/// 一张窗口缩略图（RGBA，行序自上而下）。
-pub struct Thumbnail {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-/// 抓图结果：区分「没抓到」和「超时」——超时往往意味着目标窗口卡死了，值得记日志。
-pub enum ThumbnailOutcome {
-    Got(Thumbnail),
-    Miss,
-    /// 目标窗口在超时时间内没有响应（`PrintWindow` 卡住）。
-    Timeout,
-    /// 上一次抓图还卡着，本次直接跳过。
-    Busy,
-}
-
-/// 同时只允许一个抓图线程；卡住时不再堆线程。
-static THUMB_INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 带超时的抓图。
-///
-/// `PrintWindow` 是同步跨进程调用：只要壁纸窗口的消息循环不转（Unity 卡死、进程被
-/// `NtSuspendProcess` 挂起、D3D 设备丢失…），它就会无限期等下去，把调用线程一起带走，
-/// 表现出来就是「宿主/桌面忽然无响应」（Windows 事件日志里的 AppHangXProcB1）。
-/// 放到独立线程里 + 超时返回，界面和 IPC 线程池就永远不会被拖死；卡住的那条线程会在
-/// 窗口恢复响应后自己退出并清掉 in-flight 标记。
-pub fn capture_thumbnail_guarded(
-    hwnd: isize,
-    max_width: i32,
-    timeout: std::time::Duration,
-) -> ThumbnailOutcome {
-    use std::sync::atomic::Ordering;
-    use std::sync::mpsc;
-    if hwnd == 0 {
-        return ThumbnailOutcome::Miss;
-    }
-    if THUMB_INFLIGHT.swap(true, Ordering::SeqCst) {
-        return ThumbnailOutcome::Busy;
-    }
-    let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("wp-thumbnail".to_string())
-        .spawn(move || {
-            let thumb = capture_thumbnail(HWND(hwnd as *mut c_void), max_width);
-            THUMB_INFLIGHT.store(false, Ordering::SeqCst);
-            let _ = tx.send(thumb);
-        });
-    if spawned.is_err() {
-        THUMB_INFLIGHT.store(false, Ordering::SeqCst);
-        return ThumbnailOutcome::Miss;
-    }
-    match rx.recv_timeout(timeout) {
-        Ok(Some(thumb)) => ThumbnailOutcome::Got(thumb),
-        Ok(None) => ThumbnailOutcome::Miss,
-        Err(_) => ThumbnailOutcome::Timeout,
-    }
-}
-
-/// 把窗口画面抓成一张缩略图，给主界面做「当前壁纸预览」。
-///
-/// 用 `PrintWindow(PW_RENDERFULLCONTENT)` + `StretchBlt` 缩到 `max_width` 以内，
-/// 再 `GetDIBits` 取像素。返回 `None` 的三种情况：窗口无效、抓不到、抓到的是**全黑**帧
-/// （DirectX 独占渲染的窗口经常如此）—— 界面据此显示「此壁纸无法实时预览」而不是一块黑。
-///
-/// 注意：**不要在壁纸进程被挂起时调用**，`PrintWindow` 会等目标进程响应而卡住；
-/// 调用方（命令层）已经用 `paused` 挡在前面。
-pub fn capture_thumbnail(hwnd: HWND, max_width: i32) -> Option<Thumbnail> {
-    if hwnd.is_invalid() || max_width <= 0 {
-        return None;
-    }
-    unsafe {
-        let mut client = RECT::default();
-        if GetClientRect(hwnd, &mut client).is_err() {
-            return None;
-        }
-        let width = client.right - client.left;
-        let height = client.bottom - client.top;
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        let scale = (max_width as f32 / width as f32).min(1.0);
-        let thumb_width = ((width as f32 * scale).round() as i32).max(1);
-        let thumb_height = ((height as f32 * scale).round() as i32).max(1);
-
-        let screen = GetDC(None);
-        if screen.is_invalid() {
-            return None;
-        }
-        let full_dc = CreateCompatibleDC(Some(screen));
-        let thumb_dc = CreateCompatibleDC(Some(screen));
-        let full_bitmap = CreateCompatibleBitmap(screen, width, height);
-        let thumb_bitmap = CreateCompatibleBitmap(screen, thumb_width, thumb_height);
-        if full_dc.is_invalid()
-            || thumb_dc.is_invalid()
-            || full_bitmap.is_invalid()
-            || thumb_bitmap.is_invalid()
-        {
-            let _ = ReleaseDC(None, screen);
-            return None;
-        }
-
-        let old_full = SelectObject(full_dc, HGDIOBJ(full_bitmap.0));
-        let printed = PrintWindow(hwnd, full_dc, PW_RENDERFULLCONTENT).as_bool();
-
-        let old_thumb = SelectObject(thumb_dc, HGDIOBJ(thumb_bitmap.0));
-        let _ = SetStretchBltMode(thumb_dc, HALFTONE);
-        let stretched = if printed {
-            StretchBlt(
-                thumb_dc,
-                0,
-                0,
-                thumb_width,
-                thumb_height,
-                Some(full_dc),
-                0,
-                0,
-                width,
-                height,
-                SRCCOPY,
-            )
-            .as_bool()
-        } else {
-            false
-        };
-
-        let mut result = None;
-        if stretched {
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = thumb_width;
-            // 负高度 = 自上而下，省得再翻一次行
-            info.bmiHeader.biHeight = -thumb_height;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB.0;
-
-            let mut buffer = vec![0u8; (thumb_width * thumb_height * 4) as usize];
-            let lines = GetDIBits(
-                thumb_dc,
-                thumb_bitmap,
-                0,
-                thumb_height as u32,
-                Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
-                &mut info,
-                DIB_RGB_COLORS,
-            );
-            if lines > 0 {
-                // BGRA → RGBA。注意 `GetDIBits` 拿到的 32bpp 位图 **alpha 恒为 0**，
-                // 直接交给前端画会变成全透明（看起来就是一张白图），必须补满 255。
-                let mut darkest: u8 = 0;
-                for pixel in buffer.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                    pixel[3] = 255;
-                    darkest = darkest.max(pixel[0]).max(pixel[1]).max(pixel[2]);
-                }
-                // 全黑说明 PrintWindow 没拿到真实画面（D3D 独占窗口的典型表现）
-                if darkest > 8 {
-                    result = Some(Thumbnail {
-                        width: thumb_width as u32,
-                        height: thumb_height as u32,
-                        rgba: buffer,
-                    });
-                }
-            }
-        }
-
-        SelectObject(thumb_dc, old_thumb);
-        SelectObject(full_dc, old_full);
-        let _ = DeleteObject(HGDIOBJ(thumb_bitmap.0));
-        let _ = DeleteObject(HGDIOBJ(full_bitmap.0));
-        let _ = DeleteDC(thumb_dc);
-        let _ = DeleteDC(full_dc);
-        let _ = ReleaseDC(None, screen);
-        result
-    }
 }
 
 #[cfg(test)]

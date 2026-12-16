@@ -4,6 +4,7 @@
  * 拖放导入的整窗高亮由 main.ts 负责，进度条 DOM 在这里。
  */
 import { api, EV, safeListen, type ImportProgress, type WallpaperEntry } from "./api";
+import { removeCover, watchCover } from "./covers";
 import {
   getImportProgress,
   getLibraryDir,
@@ -24,13 +25,18 @@ import {
 import { clear, fmtBytes, fmtRelative, h, icon, modalConfirm, modalPrompt } from "./ui";
 import type { Tab } from "./tabs";
 
-export function createLibraryTab(): Tab {
+export function createLibraryTab(): Tab & { importWallpaper(): Promise<void> } {
   let entries: WallpaperEntry[] = [];
   let filter = "";
   let importing = false;
   let loaded = false;
   /** 上次渲染的数据指纹，避免无意义的整表重建 */
   let lastKey = "";
+  const coverSubscriptions: Array<() => void> = [];
+
+  function clearCoverSubscriptions(): void {
+    for (const unsubscribe of coverSubscriptions.splice(0)) unsubscribe();
+  }
 
   /* ------------------------------------------------------------ 结构 */
 
@@ -105,13 +111,12 @@ export function createLibraryTab(): Tab {
   function renderGrid(force: boolean): void {
     const list = visibleEntries();
     const activeId = getRuntime().wallpaperId;
-    const key = `${lang()}|${filter}|${activeId}|${list
-      .map((e) => `${e.id}:${e.name}:${e.broken ? 1 : 0}:${e.missingExe ? 1 : 0}:${e.sizeBytes}`)
-      .join(",")}`;
+    const key = JSON.stringify([lang(), filter, activeId, list]);
     if (!force && key === lastKey) return;
     lastKey = key;
 
     clear(grid);
+    clearCoverSubscriptions();
     clear(emptyBox);
 
     if (list.length === 0) {
@@ -137,10 +142,30 @@ export function createLibraryTab(): Tab {
   }
 
   function renderCard(entry: WallpaperEntry, isActive: boolean): HTMLElement {
-    const logo = h("div", {
-      cls: `wp-card__logo${entry.unity ? " wp-card__logo--unity" : ""}`,
-      text: entry.unity ? "U" : "?",
-      title: entry.unity ? t("library.card.unityUnknown") : t("library.card.notUnity"),
+    const coverImage = h("img", {
+      cls: "wp-card__image",
+      attrs: { alt: "", loading: "lazy", decoding: "async" },
+    });
+    const cover = h(
+      "div",
+      { cls: "wp-card__cover" },
+      h("div", { cls: "wp-card__fallback", html: icon("monitor", 40) }),
+      coverImage,
+      isActive && h("span", {
+        cls: "wp-card__active",
+        html: icon("check", 13),
+      }, t("library.card.active")),
+    );
+    coverImage.addEventListener("load", () => cover.classList.add("has-image"));
+    coverImage.addEventListener("error", () => cover.classList.remove("has-image"));
+    const stopCover = watchCover(entry.id, (url) => {
+      cover.classList.remove("has-image");
+      if (url) coverImage.src = url;
+      else coverImage.removeAttribute("src");
+    });
+    coverSubscriptions.push(() => {
+      coverImage.removeAttribute("src");
+      stopCover();
     });
 
     const meta = h("div", {
@@ -149,18 +174,6 @@ export function createLibraryTab(): Tab {
         fmtRelative(entry.importedAt, lang()),
       ])}`,
     });
-
-    const top = h(
-      "div",
-      { cls: "wp-card__top" },
-      logo,
-      h(
-        "div",
-        { style: "min-width:0;flex:1" },
-        h("div", { cls: "wp-card__name", text: entry.name, title: entry.dir }),
-        meta,
-      ),
-    );
 
     const badges = h("div", { cls: "wp-card__badges" });
     if (entry.unity) {
@@ -180,9 +193,6 @@ export function createLibraryTab(): Tab {
     }
     if (entry.missingExe) {
       badges.append(h("span", { cls: "badge badge--warn", text: t("library.card.missingExe") }));
-    }
-    if (isActive) {
-      badges.append(h("span", { cls: "badge badge--ok", text: t("library.card.active") }));
     }
     badges.append(h("span", { cls: "badge", text: t("library.card.files", [entry.fileCount]) }));
 
@@ -286,6 +296,7 @@ export function createLibraryTab(): Tab {
             reportFailure(res, t("library.card.remove"));
             return;
           }
+          removeCover(entry.id);
           entries = res.value;
           toast("ok", t("library.removed", [entry.name]));
           renderAll(true);
@@ -296,16 +307,20 @@ export function createLibraryTab(): Tab {
     return h(
       "div",
       { cls: `wp-card${isActive ? " is-active" : ""}` },
-      top,
-      badges,
+      cover,
       h(
         "div",
-        { cls: "wp-card__actions" },
-        applyBtn,
-        previewBtn,
-        revealBtn,
-        renameBtn,
-        removeBtn,
+        { cls: "wp-card__body" },
+        h("div", { cls: "wp-card__name", text: entry.name, title: entry.dir }),
+        meta,
+        badges,
+        h(
+          "div",
+          { cls: "wp-card__actions" },
+          applyBtn,
+          previewBtn,
+          h("div", { cls: "wp-card__tools" }, revealBtn, renameBtn, removeBtn),
+        ),
       ),
     );
   }
@@ -404,8 +419,9 @@ export function createLibraryTab(): Tab {
     }
   }
 
-  importBtn.addEventListener("click", () => {
-    void withBusy(importBtn, async () => {
+  async function importWallpaper(): Promise<void> {
+    if (importBtn.disabled) return;
+    await withBusy(importBtn, async () => {
       const picked = await api.pickZipPath();
       if (!picked.ok) {
         reportFailure(picked, t("library.import"));
@@ -414,7 +430,8 @@ export function createLibraryTab(): Tab {
       if (picked.value === null) return; // 用户取消
       await doImport(picked.value);
     });
-  });
+  }
+  importBtn.addEventListener("click", () => void importWallpaper());
 
   refreshBtn.addEventListener("click", () => {
     void withBusy(refreshBtn, () => refresh());
@@ -447,6 +464,7 @@ export function createLibraryTab(): Tab {
 
   const unsubs: Array<() => void> = [];
   unsubs.push(
+    clearCoverSubscriptions,
     onLangChange(() => renderLang()),
     subscribeRuntime(() => renderGrid(false)),
     subscribeSettings(() => renderGrid(false)),
@@ -469,6 +487,7 @@ export function createLibraryTab(): Tab {
 
   return {
     element: body,
+    importWallpaper,
     onShow(): void {
       renderAll(true);
       renderProgress(getImportProgress());

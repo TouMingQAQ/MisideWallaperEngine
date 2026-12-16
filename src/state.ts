@@ -66,10 +66,18 @@ const toastSinks = new Set<ToastSink>();
 const MAX_LOGS = 400;
 
 const SAVE_DEBOUNCE_MS = 300;
+const VOLUME_INTERVAL_MS = 65;
 let saveTimer: number | null = null;
-/** 最近一次提交给后端的设置，用于忽略自己触发的回声 */
-let inflight: Settings | null = null;
+let pendingSettings: Partial<Settings> = {};
+let savingSettings: Partial<Settings> | null = null;
 let toastSeq = 0;
+let settingsWrites = Promise.resolve();
+let volumeDraft: { value: number; saveAt: number } | null = null;
+let volumeTimer: number | null = null;
+let volumeWriting = false;
+let previewedVolume: number | null = null;
+let lastVolumeRequestAt = -Infinity;
+let muteDraft: { value: boolean } | null = null;
 
 /* ======================================================================== *
  * 通知
@@ -126,7 +134,8 @@ export function reportFailure<T>(res: Result<T>, context?: string): void {
  * ======================================================================== */
 
 export function getSettings(): Settings {
-  return settings;
+  if (!volumeDraft && !muteDraft) return settings;
+  return { ...settings, ...processAudioSettings() };
 }
 
 export function isBackendReady(): boolean {
@@ -139,14 +148,14 @@ export function subscribeSettings(fn: () => void): () => void {
 }
 
 /** 合并后端回传的设置（后端是规范化后的事实来源） */
-function adoptSettings(next: Settings, fromBackend: boolean): void {
-  settings = { ...DEFAULT_SETTINGS, ...next };
+function adoptSettings(next: Settings): void {
+  const merged = { ...DEFAULT_SETTINGS, ...next, ...savingSettings, ...pendingSettings };
+  const audioChanged = settings.volume !== merged.volume || settings.muted !== merged.muted;
+  settings = merged;
   applyLanguage(settings.language);
   applyTheme(settings.themeMode);
-  if (fromBackend) {
-    inflight = null;
-  }
   notifyAll(settingsListeners);
+  if (audioChanged) notifyAll(runtimeListeners);
 }
 
 function applyTheme(mode: ThemeMode): void {
@@ -180,7 +189,14 @@ function watchSystemTheme(): void {
  * ======================================================================== */
 
 export function getRuntime(): RuntimeState {
-  return runtime;
+  return { ...runtime, ...processAudioSettings() };
+}
+
+function processAudioSettings(): Pick<Settings, "volume" | "muted"> {
+  return {
+    volume: volumeDraft?.value ?? settings.volume,
+    muted: muteDraft?.value ?? settings.muted,
+  };
 }
 
 export function getMonitor(): MonitorState | null {
@@ -270,6 +286,60 @@ function adoptAudioStatus(next: AudioStatus | null | undefined): void {
   notifyAll(audioListeners);
 }
 
+/** 设定命令和整份配置保存串行执行，整份保存直到执行时才读取音量/静音。 */
+function queueSettingsWrite(write: () => Promise<void>): Promise<void> {
+  const operation = settingsWrites.then(write);
+  settingsWrites = operation.catch((error: unknown) => {
+    console.error("[wp] settings write failed", error);
+  });
+  return operation;
+}
+
+function scheduleVolumeWrite(): void {
+  if (volumeTimer !== null) window.clearTimeout(volumeTimer);
+  volumeTimer = null;
+  if (volumeWriting || !volumeDraft) return;
+
+  const now = performance.now();
+  const nextPreviewAt = Math.max(now, lastVolumeRequestAt + VOLUME_INTERVAL_MS);
+  const nextWriteAt = previewedVolume === volumeDraft.value
+    ? volumeDraft.saveAt
+    : Math.min(nextPreviewAt, volumeDraft.saveAt);
+  volumeTimer = window.setTimeout(() => {
+    volumeTimer = null;
+    volumeWriting = true;
+    void queueSettingsWrite(async () => {
+      const draft = volumeDraft;
+      if (!draft) return;
+      const persist = performance.now() >= draft.saveAt;
+      if (!persist && previewedVolume === draft.value) return;
+
+      lastVolumeRequestAt = performance.now();
+      const res = await api.setVolume(draft.value, persist);
+      if (!persist) {
+        // 同一目标最多预览一次，落盘仍会重新尝试。
+        previewedVolume = draft.value;
+        return;
+      }
+
+      previewedVolume = null;
+      if (res.ok) {
+        settings = { ...settings, volume: res.value.volume };
+        lastSavedAt = Date.now();
+      } else if (volumeDraft === draft) {
+        reportFailure(res, t("settings.volume"));
+      }
+      if (volumeDraft === draft) volumeDraft = null;
+      notifyAll(settingsListeners);
+      notifyAll(runtimeListeners);
+      notifyAll(saveStateListeners);
+    }).finally(() => {
+      volumeWriting = false;
+      scheduleVolumeWrite();
+    });
+  }, Math.max(0, Math.ceil(nextWriteAt - now)));
+}
+
 /* ======================================================================== *
  * 命令包装：调用 + 缓存更新 + 失败提示
  * ======================================================================== */
@@ -326,30 +396,40 @@ export const store = {
     return res.value;
   },
 
-  /** 音量：先本地生效（滑块要跟手），再写后端 + 设置 */
-  async setVolume(volume: number): Promise<void> {
-    const clamped = Math.min(1, Math.max(0, volume));
-    runtime = { ...runtime, volume: clamped };
-    notifyAll(runtimeListeners);
-    const res = await api.setVolume(clamped);
-    if (!res.ok) {
-      reportFailure(res, t("settings.volume"));
-    } else {
-      adoptRuntime(res.value);
-    }
-    patchSettings({ volume: clamped });
+  /** 滑块直接跟随输入，播放音量限频预览，输入暂停后保存最终值。 */
+  setVolume(volume: number): void {
+    if (!Number.isFinite(volume)) return;
+    const value = Math.min(1, Math.max(0, volume));
+    if (value === (volumeDraft?.value ?? settings.volume)) return;
+    volumeDraft = { value, saveAt: performance.now() + SAVE_DEBOUNCE_MS };
+    scheduleVolumeWrite();
+  },
+
+  flushVolume(): void {
+    if (!volumeDraft || performance.now() >= volumeDraft.saveAt) return;
+    volumeDraft.saveAt = performance.now();
+    scheduleVolumeWrite();
   },
 
   async setMuted(muted: boolean): Promise<void> {
-    runtime = { ...runtime, muted };
+    if (muted === (muteDraft?.value ?? settings.muted)) return;
+    const draft = { value: muted };
+    muteDraft = draft;
     notifyAll(runtimeListeners);
-    const res = await api.setMuted(muted);
-    if (!res.ok) {
-      reportFailure(res, t("settings.muted"));
-    } else {
-      adoptRuntime(res.value);
-    }
-    patchSettings({ muted });
+    await queueSettingsWrite(async () => {
+      if (muteDraft !== draft) return;
+      const res = await api.setMuted(muted);
+      if (res.ok) {
+        settings = { ...settings, muted: res.value.muted };
+        lastSavedAt = Date.now();
+      } else if (muteDraft === draft) {
+        reportFailure(res, t("settings.muted"));
+      }
+      if (muteDraft === draft) muteDraft = null;
+      notifyAll(settingsListeners);
+      notifyAll(runtimeListeners);
+      notifyAll(saveStateListeners);
+    });
   },
 
   async setAudioEnabled(enabled: boolean): Promise<void> {
@@ -425,6 +505,7 @@ export const store = {
 
 /** 本地改一项设置：立刻更新界面，300ms 后落盘 */
 export function patchSettings(patch: Partial<Settings>): void {
+  pendingSettings = { ...pendingSettings, ...patch };
   settings = { ...settings, ...patch };
   applyLanguage(settings.language);
   applyTheme(settings.themeMode);
@@ -440,17 +521,24 @@ function scheduleSave(): void {
   }, SAVE_DEBOUNCE_MS);
 }
 
-async function commitSave(): Promise<void> {
+function commitSave(): Promise<void> {
+  return queueSettingsWrite(saveCurrentSettings);
+}
+
+async function saveCurrentSettings(): Promise<void> {
   const snapshot: Settings = { ...settings };
-  inflight = snapshot;
+  const patch = pendingSettings;
+  savingSettings = patch;
+  pendingSettings = {};
   const res = await api.saveSettings(snapshot);
+  savingSettings = null;
   if (!res.ok) {
-    inflight = null;
+    pendingSettings = { ...patch, ...pendingSettings };
     reportFailure(res, t("settings.title"));
     notifyAll(saveStateListeners);
     return;
   }
-  adoptSettings(res.value, true);
+  adoptSettings(res.value);
   lastSavedAt = Date.now();
   notifyAll(saveStateListeners);
 }
@@ -510,7 +598,7 @@ async function loadSettings(): Promise<boolean> {
   }
   backendReady = true;
   retryCount = 0;
-  adoptSettings(res.value, true);
+  adoptSettings(res.value);
   return true;
 }
 
@@ -558,13 +646,7 @@ function subscribeBackendEvents(): void {
     if (logBuffer.length > MAX_LOGS) logBuffer.splice(0, logBuffer.length - MAX_LOGS);
     notifyAll(logListeners);
   });
-  void safeListen<Settings>(EV.settings, (payload) => {
-    // 忽略自己刚提交的那一份回声，避免滑块跳回
-    if (inflight && inflight.volume === payload.volume && inflight.muted === payload.muted) {
-      inflight = null;
-    }
-    adoptSettings(payload, true);
-  });
+  void safeListen<Settings>(EV.settings, adoptSettings);
 }
 
 /* ======================================================================== *

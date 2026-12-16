@@ -89,6 +89,9 @@ const ICON_PATHS: Record<string, string> = {
   keyboard:
     "M3 7.5h18v9H3z M6 10.5h1m2.5 0h1m2.5 0h1m2.5 0h1M6 13.5h9m2.5 0h1",
   bell: "M12 3.5a5.5 5.5 0 0 0-5.5 5.5v4L5 16h14l-1.5-3V9A5.5 5.5 0 0 0 12 3.5ZM10 19a2 2 0 0 0 4 0",
+  expand: "M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5",
+  more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
+  sparkles: "M12 3c0 5-3 8-8 8 5 0 8 3 8 8 0-5 3-8 8-8-5 0-8-3-8-8ZM19 16v5m-2.5-2.5h5",
   close: "M6 6l12 12M18 6 6 18",
 };
 
@@ -601,4 +604,3 @@ export function modalPrompt(opts: PromptOptions): Promise<string | null> {
     focus(input);
   });
 }
-

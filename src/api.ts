@@ -454,7 +454,7 @@ export const api = {
 
   togglePause: () => call<RuntimeState>("toggle_pause"),
 
-  setVolume: (volume: number) => call<RuntimeState>("set_volume", { volume }),
+  setVolume: (volume: number, persist = true) => call<RuntimeState>("set_volume", { volume, persist }),
 
   setMuted: (muted: boolean) => call<RuntimeState>("set_muted", { muted }),
 

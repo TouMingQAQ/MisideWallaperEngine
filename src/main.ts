@@ -1,9 +1,9 @@
 /**
  * src/main.ts
  * 入口：单页仪表盘 + 设置弹窗 + 拖放导入 + 吐司。
- * 左侧导航已取消，所有设置都在 settings-dialog.ts 的弹窗里（壁纸库 / 音频 / 通用 / 关于）。
+ * 顶栏打开壁纸库、米塔调节面板和通用设置。
  */
-import { api, EV, safeListen, type AppInfo, type DragDropPayload } from "./api";
+import { api, EV, safeListen, type DragDropPayload } from "./api";
 import {
   getRuntime,
   initStore,
@@ -18,144 +18,100 @@ import {
   t,
   type Toast,
 } from "./state";
-import { clear, h, icon } from "./ui";
+import { h, icon } from "./ui";
 import { createDashboard } from "./dashboard";
-import { createSettingsDialog } from "./settings-dialog";
+import { createSettingsDialog, type SettingsDialog } from "./settings-dialog";
 
 /* ======================================================================== *
- * 顶栏：应用名 + 版本 · 状态胶囊 · 暂停/静音/音量 · 设置按钮
+ * 顶栏导航与共享的壁纸音量控件
  * ======================================================================== */
 
-function createTopBar(onOpenSettings: () => void): {
+function createTopBar(dialog: SettingsDialog, onToggleMita: () => void): {
   element: HTMLElement;
+  volumeBox: HTMLElement;
   update(): void;
-  setVersion(version: string): void;
 } {
-  const dot = h("span", { cls: "status__dot" });
-  const modeText = h("span");
-  const statusBits = h("span", { cls: "row", attrs: { style: "gap:6px" } });
-  const chip = h("div", { cls: "status" }, dot, modeText, statusBits);
-
   const brandName = h("div", { cls: "brand__name" });
-  const brandVersion = h("div", { cls: "brand__version" });
   const brand = h(
     "div",
     { cls: "brand" },
     h("div", { cls: "brand__badge", attrs: { "aria-hidden": "true" } }),
-    h("div", {}, brandName, brandVersion),
+    brandName,
   );
 
-  const pauseBtn = h("button", { cls: "btn btn--icon" });
   const muteBtn = h("button", { cls: "btn btn--icon" });
-  const settingsBtn = h("button", { cls: "btn" });
-  settingsBtn.addEventListener("click", onOpenSettings);
+  const libraryBtn = h("button", { cls: "btn btn--ghost", type: "button" });
+  const mitaBtn = h("button", { cls: "btn btn--ghost", type: "button", attrs: {
+    "aria-controls": "dashboard-mita", "aria-expanded": "false",
+  } });
+  const settingsBtn = h("button", { cls: "btn btn--ghost", type: "button" });
+  libraryBtn.addEventListener("click", () => dialog.open("library"));
+  mitaBtn.addEventListener("click", onToggleMita);
+  settingsBtn.addEventListener("click", () => dialog.open("general"));
 
   const volumeRange = h("input", { type: "range" });
   volumeRange.min = "0";
   volumeRange.max = "1";
   volumeRange.step = "0.01";
-  volumeRange.style.width = "110px";
+  const volumeValue = h("span", { cls: "dash__volume-value mono", attrs: { "aria-hidden": "true" } });
 
-  let draggingVolume = false;
-  volumeRange.addEventListener("pointerdown", () => {
-    draggingVolume = true;
-  });
-  volumeRange.addEventListener("pointerup", () => {
-    draggingVolume = false;
-  });
+  function updateVolumeValue(): void {
+    const percent = `${Math.round(volumeRange.valueAsNumber * 100)}%`;
+    if (volumeValue.textContent !== percent) volumeValue.textContent = percent;
+    if (volumeRange.getAttribute("aria-valuetext") !== percent) {
+      volumeRange.setAttribute("aria-valuetext", percent);
+    }
+  }
   volumeRange.addEventListener("input", () => {
-    void store.setVolume(Number(volumeRange.value));
+    updateVolumeValue();
+    store.setVolume(volumeRange.valueAsNumber);
   });
+  volumeRange.addEventListener("pointerup", () => store.flushVolume());
 
-  const volumeBox = h("div", { cls: "topbar__volume" }, pauseBtn, muteBtn, volumeRange);
+  const volumeBox = h("div", { cls: "dash__volume" }, muteBtn, volumeRange, volumeValue);
   const element = h(
     "header",
     { cls: "topbar" },
     brand,
-    chip,
-    h("div", { cls: "topbar__actions" }, volumeBox, settingsBtn),
+    h("nav", { cls: "topbar__actions" }, libraryBtn, mitaBtn, settingsBtn),
   );
-
-  let version = "0.0.10";
 
   function renderStatic(): void {
     brandName.textContent = t("app.title");
-    brandVersion.textContent = t("app.version", [version]);
+    libraryBtn.innerHTML = `${icon("library", 16)}<span>${t("dialog.tabLibrary")}</span>`;
+    mitaBtn.innerHTML = `${icon("sparkles", 16)}<span>${t("dialog.tabMita")}</span>`;
     settingsBtn.innerHTML = `${icon("settings", 15)}<span>${t("app.settings")}</span>`;
     settingsBtn.title = t("app.settings");
-  }
-
-  function renderStatus(): void {
-    const state = getRuntime();
-    dot.className =
-      state.mode === "desktop"
-        ? "status__dot status__dot--desktop"
-        : state.mode === "preview"
-          ? "status__dot status__dot--preview"
-          : "status__dot";
-    modeText.textContent =
-      state.mode === "desktop"
-        ? t("status.desktop")
-        : state.mode === "preview"
-          ? t("status.preview")
-          : t("status.stopped");
-
-    clear(statusBits);
-    if (state.mode === "stopped" || state.pid === 0) return;
-    statusBits.append(h("span", { cls: "status__pill", text: t("status.pid", [state.pid]) }));
-    if (state.userPaused) {
-      statusBits.append(
-        h("span", { cls: "status__pill status__pill--warn", text: t("status.pausedUser") }),
-      );
-    } else if (state.autoPaused) {
-      statusBits.append(
-        h("span", { cls: "status__pill status__pill--warn", text: t("status.pausedAuto") }),
-      );
-    }
-    if (state.occluded) {
-      statusBits.append(
-        h("span", { cls: "status__pill status__pill--warn", text: t("status.occluded") }),
-      );
-    }
-    if (state.memoryMb > 0) {
-      statusBits.append(
-        h("span", { cls: "muted", text: t("status.memory", [Math.round(state.memoryMb)]) }),
-      );
-    }
+    volumeRange.title = t("dash.wallpaperVolume");
+    volumeRange.setAttribute("aria-label", volumeRange.title);
   }
 
   function renderButtons(): void {
     const state = getRuntime();
-    const running = state.mode !== "stopped" && state.pid !== 0;
     const backendUp = isBackendReady();
-    const paused = state.userPaused || state.autoPaused || state.paused;
-
-    pauseBtn.innerHTML = icon(paused ? "play" : "pause", 15);
-    pauseBtn.title = paused ? t("action.resume") : t("action.pause");
-    pauseBtn.disabled = !running || !backendUp;
+    volumeRange.disabled = !backendUp;
+    muteBtn.disabled = !backendUp;
 
     muteBtn.innerHTML = icon(state.muted ? "mute" : "volume", 15);
     muteBtn.title = state.muted ? t("action.unmute") : t("action.mute");
 
-    if (!draggingVolume) volumeRange.value = String(Math.min(1, Math.max(0, state.volume || 0)));
+    const volume = Math.round(state.volume * 100) / 100;
+    if (volumeRange.valueAsNumber !== volume) volumeRange.valueAsNumber = volume;
+    updateVolumeValue();
   }
 
-  pauseBtn.addEventListener("click", () => void store.togglePause());
   muteBtn.addEventListener("click", () => void store.setMuted(!getRuntime().muted));
 
   function update(): void {
-    renderStatic();
-    renderStatus();
     renderButtons();
   }
+  renderStatic();
+  onLangChange(renderStatic);
 
   return {
     element,
+    volumeBox,
     update,
-    setVersion(next: string): void {
-      version = next || version;
-      renderStatic();
-    },
   };
 }
 
@@ -256,8 +212,8 @@ function boot(): void {
 
   /* ---- 弹窗 + 仪表盘 ---- */
   const dialog = createSettingsDialog();
-  const dashboard = createDashboard(dialog);
-  const topBar = createTopBar(() => dialog.open());
+  const topBar = createTopBar(dialog, () => dashboard.toggleMita());
+  const dashboard = createDashboard(dialog, topBar.volumeBox);
 
   topbarHost.replaceWith(topBar.element);
   viewHost.append(dashboard.element);
@@ -334,15 +290,13 @@ function boot(): void {
     })();
   });
 
-  /* ---- 初始化：拿设置 + 版本号 ---- */
+  /* ---- 初始化设置 ---- */
   void (async () => {
     await initStore();
     topBar.update();
     dashboard.refresh();
     if (!isBackendReady()) console.warn("[wp] 后端未就绪，界面以降级模式运行");
 
-    const info: AppInfo | null = await api.appInfo().then((res) => (res.ok ? res.value : null));
-    if (info) topBar.setVersion(info.version);
   })();
 
   document.documentElement.lang = lang();

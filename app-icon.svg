@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>MiSide Wallpaper Engine</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#62d4ff"/>
+      <stop offset="0.45" stop-color="#4c8dff"/>
+      <stop offset="1" stop-color="#6755dc"/>
+    </linearGradient>
+    <linearGradient id="horizon" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop stop-color="#89e6ff"/>
+      <stop offset="0.55" stop-color="#b4a2ff"/>
+      <stop offset="1" stop-color="#ffabd9"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect width="128" height="128" rx="30"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <path fill="url(#sky)" d="M0 0h128v128H0z"/>
+    <path fill="url(#horizon)" opacity="0.4" d="M0 68C42 68 58 118 128 78v50H0Z"/>
+    <path fill="url(#horizon)" opacity="0.72" d="M0 110C72 110 78 74 128 64v64H0Z"/>
+    <circle cx="87" cy="33" r="9" fill="#fff"/>
+    <path d="M23 88 40 39Q43.4 29.2 47.4 39L63 77.2Q65 82.1 68 77.3L79.5 58.9Q83.5 52.5 87.4 59L105 88"
+          fill="none" stroke="#fff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

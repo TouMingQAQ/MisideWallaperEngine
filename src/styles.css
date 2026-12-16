@@ -147,15 +147,9 @@ textarea {
 }
 
 .brand__badge {
-  display: grid;
-  place-items: center;
   width: 26px;
   height: 26px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: var(--accent-text);
-  font-size: 13px;
-  font-weight: 800;
+  background: url("../app-icon.svg") center / contain no-repeat;
 }
 
 .brand__name {

@@ -41,7 +41,7 @@ function createTopBar(onOpenSettings: () => void): {
   const brand = h(
     "div",
     { cls: "brand" },
-    h("div", { cls: "brand__badge", text: "M" }),
+    h("div", { cls: "brand__badge", attrs: { "aria-hidden": "true" } }),
     h("div", {}, brandName, brandVersion),
   );
 

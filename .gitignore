@@ -9,6 +9,7 @@ target/
 target-verify/
 src-tauri/target/
 src-tauri/target-verify/
+/src-tauri/installer/build/
 # tauri-build 生成的 schema / 能力清单，构建时自动重建
 src-tauri/gen/
 
@@ -28,3 +29,4 @@ npm-debug.log*
 .env
 .env.local
 .env.*.local
+.mnemon

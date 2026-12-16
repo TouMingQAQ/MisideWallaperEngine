@@ -16,7 +16,8 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** 从 VS 安装器的实例清单里读出安装路径（最可靠，不依赖注册表）。 */
 function installPathsFromInstances() {
@@ -55,7 +56,7 @@ function installPathsFromVswhere() {
     .filter(Boolean);
 }
 
-function findVcvars() {
+function findVcvars(architecture) {
   const roots = [
     process.env.VSINSTALLDIR,
     ...installPathsFromVswhere(),
@@ -67,22 +68,26 @@ function findVcvars() {
     "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools",
   ].filter(Boolean);
 
+  const names = architecture === "x64" ? ["vcvars64.bat", "vcvarsall.bat"] : ["vcvarsall.bat"];
   for (const root of roots) {
-    for (const name of ["vcvars64.bat", "vcvarsall.bat"]) {
+    for (const name of names) {
       const candidate = join(root, "VC", "Auxiliary", "Build", name);
-      if (existsSync(candidate)) return candidate;
+      if (existsSync(candidate)) {
+        return { path: candidate, args: name === "vcvarsall.bat" ? architecture : "" };
+      }
     }
   }
   return null;
 }
 
 /** 通过临时 .cmd 执行 vcvars 并回吐环境变量，再合并进当前进程。 */
-function importMsvcEnv(batPath) {
+function importMsvcEnv({ path, args }) {
   const wrapper = join(tmpdir(), `msvc-env-${process.pid}.cmd`);
   const script = [
     "@echo off",
     "chcp 65001 >nul",
-    `call "${batPath}" >nul 2>&1`,
+    `call "${path}" ${args} 1>&2`,
+    "if errorlevel 1 exit /b %errorlevel%",
     "set",
     "",
   ].join("\r\n");
@@ -95,8 +100,8 @@ function importMsvcEnv(batPath) {
       maxBuffer: 32 * 1024 * 1024,
     });
     content = result.stdout ?? "";
-    if (!content.trim()) {
-      throw new Error(`执行 vcvars 失败：${batPath}\n${result.stderr ?? ""}${result.error ?? ""}`);
+    if (result.status !== 0 || !content.trim()) {
+      throw new Error(`执行 vcvars 失败：${path}\n${result.stderr ?? ""}${result.error ?? ""}`);
     }
   } finally {
     try {
@@ -117,6 +122,15 @@ function importMsvcEnv(batPath) {
   return count;
 }
 
+export function configureMsvc(architecture) {
+  const vcvars = findVcvars(architecture);
+  if (!vcvars) return false;
+
+  const count = importMsvcEnv(vcvars);
+  console.log(`[with-msvc] 已导入 ${count} 个环境变量 (${architecture}) ← ${vcvars.path}`);
+  return true;
+}
+
 function main() {
   const args = process.argv.slice(2);
   if (args.length === 0) {
@@ -127,16 +141,10 @@ function main() {
     process.exit(2);
   }
 
-  if (process.platform === "win32") {
-    const vcvars = findVcvars();
-    if (vcvars) {
-      const count = importMsvcEnv(vcvars);
-      console.log(`[with-msvc] 已导入 ${count} 个环境变量 ← ${vcvars}`);
-    } else {
-      console.warn(
-        "[with-msvc] 未找到 vcvars64.bat，直接执行命令（若已安装 MSVC 并配置好环境可忽略）",
-      );
-    }
+  if (process.platform === "win32" && !configureMsvc("x64")) {
+    console.warn(
+      "[with-msvc] 未找到 vcvars64.bat，直接执行命令（若已安装 MSVC 并配置好环境可忽略）",
+    );
   }
 
   const [command, ...rest] = args;
@@ -166,4 +174,6 @@ function main() {
   process.exit(result.status ?? 0);
 }
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

@@ -1,7 +1,7 @@
 {
   "name": "miside-wallpaper-engine",
   "private": true,
-  "version": "0.0.10",
+  "version": "0.0.11",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "app:dev": "node scripts/with-msvc.mjs tauri dev",
-    "app:build": "node scripts/with-msvc.mjs tauri build",
+    "app:build": "node scripts/build-native-installer.mjs",
+    "app:bundle": "node scripts/build-native-installer.mjs --bundle-only",
     "check": "tsc --noEmit && cargo check --manifest-path src-tauri/Cargo.toml",
     "test:rust": "node scripts/with-msvc.mjs cargo test --manifest-path src-tauri/Cargo.toml --lib -- --nocapture"
   },

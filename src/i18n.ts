@@ -17,7 +17,7 @@ const zhCN = {
   "status.pid": "PID {0}",
   "status.pausedUser": "已暂停",
   "status.pausedAuto": "自动暂停",
-  "status.occluded": "被全屏遮挡",
+  "status.occluded": "检测到屏幕遮挡",
   "status.memory": "{0} MB",
   "status.noWallpaper": "未选择壁纸",
 
@@ -215,6 +215,11 @@ const zhCN = {
   "settings.volume": "音量",
   "settings.muted": "静音",
   "settings.groupPause": "暂停条件",
+  "settings.pauseMonitorScope": "暂停检测范围",
+  "settings.pauseMonitorScopeHint": "遮挡和前台应用检测使用此范围。自选时，仅检测勾选且已连接的显示器。",
+  "settings.pauseMonitorScope.wallpaper": "壁纸所在显示器",
+  "settings.pauseMonitorScope.all": "全部显示器",
+  "settings.pauseMonitorScope.selected": "自选显示器",
   "settings.pauseOnFullscreen": "有应用遮挡桌面时暂停",
   "settings.pauseOnFullscreenHint":
     "检测到有应用盖住桌面（全屏程序、无边框游戏等）时挂起壁纸。按下面的「检测算法」判断；条件要连续满足一小会儿才生效，切换窗口、Alt+Tab 这类一闪而过的信号不会让壁纸停一下。回到桌面后会立即解除遮挡暂停，即使后台的全屏游戏窗口仍然存在。",
@@ -231,7 +236,7 @@ const zhCN = {
   "settings.pauseOnBatterySaverHint": "系统进入「节电模式」时挂起壁纸，进一步省电。",
   "settings.pauseWhenForeground": "前台有应用时暂停",
   "settings.pauseWhenForegroundHint":
-    "只要前台不是桌面（有任何应用在运行）就挂起壁纸，比「遮挡」更激进。",
+    "前台应用位于检测范围内时挂起壁纸，窗口无需铺满屏幕。",
   "settings.groupInput": "输入",
   "settings.inputForward": "转发鼠标键盘",
   "settings.inputForwardHint": "桌面处于前台时把指针与按键事件发给壁纸窗口。",
@@ -342,7 +347,7 @@ const enUS: Record<I18nKey, string> = {
   "status.pid": "PID {0}",
   "status.pausedUser": "Paused",
   "status.pausedAuto": "Auto-paused",
-  "status.occluded": "Hidden by fullscreen app",
+  "status.occluded": "Screen coverage detected",
   "status.memory": "{0} MB",
   "status.noWallpaper": "No wallpaper selected",
 
@@ -549,6 +554,11 @@ const enUS: Record<I18nKey, string> = {
   "settings.volume": "Volume",
   "settings.muted": "Muted",
   "settings.groupPause": "Pause conditions",
+  "settings.pauseMonitorScope": "Monitors that can trigger a pause",
+  "settings.pauseMonitorScopeHint": "Applies to screen coverage and foreground apps. With a custom selection, only checked, connected monitors are monitored.",
+  "settings.pauseMonitorScope.wallpaper": "Wallpaper monitors",
+  "settings.pauseMonitorScope.all": "All monitors",
+  "settings.pauseMonitorScope.selected": "Select monitors",
   "settings.pauseOnFullscreen": "Pause when an app covers the desktop",
   "settings.pauseOnFullscreenHint":
     "Suspend the wallpaper when an app covers the desktop (fullscreen apps, borderless games, etc.), decided by the detection algorithm below. The condition must hold briefly before it takes effect, so brief signals such as Alt+Tab no longer stop the wallpaper. Returning to the desktop immediately clears this pause, even if a borderless fullscreen game is still running behind it.",
@@ -565,7 +575,7 @@ const enUS: Record<I18nKey, string> = {
   "settings.pauseOnBatterySaverHint": "Suspend the wallpaper when the system enters Battery Saver.",
   "settings.pauseWhenForeground": "Pause when any app is in front",
   "settings.pauseWhenForegroundHint":
-    "Suspend the wallpaper whenever the foreground is not the desktop (any app running) — more aggressive than coverage.",
+    "Suspend the wallpaper when the foreground app is on a monitored screen, regardless of window size.",
   "settings.groupInput": "Input",
   "settings.inputForward": "Forward mouse & keyboard",
   "settings.inputForwardHint": "Send pointer and key events to the wallpaper window while the desktop is in front.",

@@ -54,6 +54,8 @@ export interface Settings {
   pauseOnBattery: boolean;
   pauseOnBatterySaver: boolean;
   pauseWhenForeground: boolean;
+  pauseMonitorScope: "wallpaper" | "all" | "selected";
+  pauseMonitorNames: string[];
   /** 遮挡/全屏检测算法：grid（默认，多窗口拼合）/ foreground（只看前台）/ all（任一窗口）/ gamemode（独占全屏） */
   pauseAlgorithm: "grid" | "foreground" | "all" | "gamemode";
   inputForward: boolean;
@@ -285,6 +287,8 @@ export const DEFAULT_SETTINGS: Settings = {
   pauseOnBattery: false,
   pauseOnBatterySaver: false,
   pauseWhenForeground: false,
+  pauseMonitorScope: "wallpaper",
+  pauseMonitorNames: [],
   pauseAlgorithm: "grid",
   inputForward: false,
   inputLocked: false,

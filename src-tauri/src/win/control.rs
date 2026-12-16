@@ -46,9 +46,9 @@ const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemState {
-    /// 按当前算法判定：有可见应用盖住了目标显示器（`pause_algorithm` 决定怎么算）。
+    /// 按当前算法判定：有可见应用盖住了参与暂停检测的显示器。
     pub covered: bool,
-    /// 前台有普通应用（非桌面、非壁纸、非宿主自己）。
+    /// 参与暂停检测的显示器上有普通应用处于前台。
     pub foreground_app: bool,
     /// 正在用电池。
     pub on_battery: bool,
@@ -58,22 +58,55 @@ pub struct SystemState {
     pub desktop_foreground: bool,
 }
 
-/// 采样一次系统状态。`settings` 用来决定用哪种覆盖算法。
+/// 采样一次系统状态。
 pub fn system_state(settings: &Settings) -> SystemState {
     let desktop_foreground = desktop::is_desktop_foreground();
+    let foreground = unsafe { GetForegroundWindow() };
+    let targets = pause_targets(settings, &desktop::monitors());
+    let foreground_on_target = !desktop_foreground
+        && desktop::monitor_of_window(foreground)
+            .is_some_and(|monitor| targets.contains(&monitor.rect()));
     SystemState {
-        covered: monitor_covered(settings, desktop_foreground),
-        foreground_app: foreground_is_app(),
+        covered: monitor_covered(
+            settings,
+            &targets,
+            foreground,
+            desktop_foreground,
+            foreground_on_target,
+        ),
+        foreground_app: foreground_on_target && foreground_is_app(foreground),
         on_battery: is_on_battery(),
         on_battery_saver: is_battery_saver_on(),
         desktop_foreground,
     }
 }
 
-/// 判定「是否有应用盖住了目标显示器」——按设置里的算法分派。
+fn pause_targets(settings: &Settings, monitors: &[desktop::MonitorInfo]) -> Vec<RECT> {
+    match settings.pause_monitor_scope.as_str() {
+        "selected" => monitors
+            .iter()
+            .filter(|monitor| settings.pause_monitor_names.contains(&monitor.name))
+            .map(desktop::MonitorInfo::rect)
+            .collect(),
+        "all" => monitors.iter().map(desktop::MonitorInfo::rect).collect(),
+        _ => {
+            if let Some(monitor) = monitors
+                .iter()
+                .find(|monitor| monitor.index == settings.monitor_index)
+            {
+                vec![monitor.rect()]
+            } else {
+                // 全屏铺设，或者目标显示器已断开时，壁纸铺在整个虚拟桌面。
+                monitors.iter().map(desktop::MonitorInfo::rect).collect()
+            }
+        }
+    }
+}
+
+/// 在参与检测的显示器中，任意一块被遮挡就算命中。
 ///
 /// 对齐 Lively 的 `ProcessMonitorAlgorithm`：
-/// * `gamemode` —— 只用系统 `SHQueryUserNotificationState == QUNS_RUNNING_D3D_FULL_SCREEN`（独占全屏游戏）；
+/// * `gamemode` —— 用系统独占全屏状态识别游戏，用前台窗口定位显示器；
 /// * `foreground` —— 只看前台窗口，它最大化或盖满 ≥95% 目标屏才算；
 /// * `all` —— 任一可见窗口最大化或盖满 ≥95% 目标屏就算；
 /// * `grid`（默认）—— 多个窗口**拼起来**盖满 ≥95% 才算（把两个半屏窗口也认定为遮挡）。
@@ -83,24 +116,38 @@ pub fn system_state(settings: &Settings) -> SystemState {
 /// 它的窗口通常仍然满足 `IsWindowVisible`，只是被桌面盖在了下面；如果继续把它算进
 /// 覆盖面积，壁纸就会一直保持暂停，直到游戏进程退出。这正是“切回桌面后壁纸卡死、
 /// 重启壁纸也没用，关掉游戏才恢复”的根因。
-pub fn monitor_covered(settings: &Settings, desktop_foreground: bool) -> bool {
-    if desktop_foreground {
+fn monitor_covered(
+    settings: &Settings,
+    targets: &[RECT],
+    foreground: HWND,
+    desktop_foreground: bool,
+    foreground_on_target: bool,
+) -> bool {
+    if desktop_foreground || targets.is_empty() {
         return false;
     }
-    if settings.pause_algorithm == "gamemode" {
-        return gamemode_fullscreen();
-    }
-    let target = desktop::target_rect(settings.monitor_index);
-    let windows = visible_app_windows();
     match settings.pause_algorithm.as_str() {
+        "gamemode" => foreground_on_target && gamemode_fullscreen(),
         "foreground" => {
-            // 只看前台：前台必须是普通应用，且它自己盖住了目标屏
-            let foreground = unsafe { GetForegroundWindow() };
-            windows.iter().any(|w| *w == foreground) && window_covers_target(foreground, target)
+            window_is_app_candidate(foreground)
+                && window_bounds(foreground).is_some_and(|window| {
+                    targets
+                        .iter()
+                        .any(|&target| window_covers_target(window, target))
+                })
         }
-        "all" => windows.iter().any(|w| window_covers_target(*w, target)),
+        "all" => visible_app_windows().iter().any(|&window| {
+            targets
+                .iter()
+                .any(|&target| window_covers_target(window, target))
+        }),
         // grid 与任何未知值都走网格拼接
-        _ => windows_covered_by_grid(&windows, target),
+        _ => {
+            let windows = visible_app_windows();
+            targets
+                .iter()
+                .any(|&target| windows_covered_by_grid(&windows, target))
+        }
     }
 }
 
@@ -110,18 +157,21 @@ const COVER_THRESHOLD: f32 = 0.95;
 const GRID_TILE: i32 = 50;
 
 /// 枚举所有「可见的普通应用窗口」——排除桌面层、壁纸自己、宿主自己、工具窗、被 DWM cloak 的窗口。
-fn visible_app_windows() -> Vec<HWND> {
+fn visible_app_windows() -> Vec<WindowBounds> {
     unsafe extern "system" fn callback(window: HWND, data: LPARAM) -> windows::core::BOOL {
-        let out = &mut *(data.0 as *mut Vec<HWND>);
+        let out = &mut *(data.0 as *mut Vec<WindowBounds>);
         if window_is_app_candidate(window) {
-            out.push(window);
+            out.extend(window_bounds(window));
         }
         windows::core::BOOL(1)
     }
 
-    let mut out: Vec<HWND> = Vec::new();
+    let mut out: Vec<WindowBounds> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(callback), LPARAM(&mut out as *mut Vec<HWND> as isize));
+        let _ = EnumWindows(
+            Some(callback),
+            LPARAM(&mut out as *mut Vec<WindowBounds> as isize),
+        );
     }
     out
 }
@@ -170,21 +220,29 @@ fn window_is_app_candidate(window: HWND) -> bool {
     }
 }
 
-/// 单个窗口是否「盖住了目标显示器」：最大化且覆盖目标主要区域，或与目标的重叠 ≥95%。
-fn window_covers_target(window: HWND, target: RECT) -> bool {
+#[derive(Clone, Copy)]
+struct WindowBounds {
+    rect: RECT,
+    maximized: bool,
+}
+
+fn window_bounds(window: HWND) -> Option<WindowBounds> {
     let mut rect = RECT::default();
-    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
-        return false;
-    }
-    if unsafe { IsZoomed(window) }.as_bool() {
-        // 最大化窗口基本铺满它所在显示器；只要它确实落在目标屏上就算
-        return intersects_ratio(rect, target) >= 0.5;
-    }
-    intersects_ratio(rect, target) >= COVER_THRESHOLD
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    Some(WindowBounds {
+        rect,
+        maximized: unsafe { IsZoomed(window) }.as_bool(),
+    })
+}
+
+/// 单个窗口是否「盖住了目标显示器」：最大化且覆盖目标主要区域，或与目标的重叠 ≥95%。
+fn window_covers_target(window: WindowBounds, target: RECT) -> bool {
+    let threshold = if window.maximized { 0.5 } else { COVER_THRESHOLD };
+    intersects_ratio(window.rect, target) >= threshold
 }
 
 /// 多个窗口「拼起来」盖住目标显示器的比例是否达到阈值（网格并集法）。
-fn windows_covered_by_grid(windows: &[HWND], target: RECT) -> bool {
+fn windows_covered_by_grid(windows: &[WindowBounds], target: RECT) -> bool {
     let width = target.right - target.left;
     let height = target.bottom - target.top;
     if width <= 0 || height <= 0 {
@@ -197,25 +255,23 @@ fn windows_covered_by_grid(windows: &[HWND], target: RECT) -> bool {
     let mut covered_count: i32 = 0;
 
     for &window in windows {
-        let mut rect = RECT::default();
-        if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
-            continue;
-        }
         // 单窗口就盖满、或最大化窗口落在目标屏上：直接算覆盖
-        if intersects_ratio(rect, target) >= COVER_THRESHOLD {
+        if window_covers_target(window, target) {
             return true;
         }
-        if unsafe { IsZoomed(window) }.as_bool() && intersects_ratio(rect, target) >= 0.5 {
-            return true;
-        }
-        // 把窗口覆盖到的格子打上标记
-        let x0 = ((rect.left - target.left) / GRID_TILE).max(0);
-        let x1 = ((rect.right - target.left - 1) / GRID_TILE).min(cols - 1);
-        let y0 = ((rect.top - target.top) / GRID_TILE).max(0);
-        let y1 = ((rect.bottom - target.top - 1) / GRID_TILE).min(rows - 1);
-        if x1 < x0 || y1 < y0 {
+        // 先裁到目标屏，避免相邻屏上的窗口因负数整除被计入边缘格子。
+        let rect = window.rect;
+        let left = rect.left.max(target.left);
+        let top = rect.top.max(target.top);
+        let right = rect.right.min(target.right);
+        let bottom = rect.bottom.min(target.bottom);
+        if left >= right || top >= bottom {
             continue;
         }
+        let x0 = (left - target.left) / GRID_TILE;
+        let x1 = (right - target.left - 1) / GRID_TILE;
+        let y0 = (top - target.top) / GRID_TILE;
+        let y1 = (bottom - target.top - 1) / GRID_TILE;
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let index = (y * cols + x) as usize;
@@ -254,13 +310,12 @@ fn gamemode_fullscreen() -> bool {
 }
 
 /// 前台是不是一个普通应用（非桌面、非壁纸、非宿主、非任务栏/开始菜单等外壳 UI）。
-fn foreground_is_app() -> bool {
+fn foreground_is_app(foreground: HWND) -> bool {
     unsafe {
-        let foreground = GetForegroundWindow();
         if foreground.is_invalid() {
             return false;
         }
-        if desktop::is_desktop_foreground() || desktop::is_wallpaper_window(foreground) {
+        if desktop::is_wallpaper_window(foreground) {
             return false;
         }
         // 关键：任务栏 / 开始菜单 / 任务视图 / 桌面图标等外壳窗口出现在前台，
@@ -734,6 +789,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screen_a_can_pause_wallpaper_on_screen_b_when_in_scope() {
+        let screen_a = desktop::MonitorInfo {
+            index: 0,
+            name: "A".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            scale_factor: 1.0,
+        };
+        let screen_b = desktop::MonitorInfo {
+            index: 1,
+            name: "B".into(),
+            x: -1920,
+            y: 200,
+            primary: false,
+            ..screen_a.clone()
+        };
+        let windows = [WindowBounds {
+            rect: screen_a.rect(),
+            maximized: true,
+        }];
+        let monitors = [screen_a, screen_b];
+        let mut settings = Settings {
+            monitor_index: 1,
+            ..Settings::default()
+        };
+        let check = |settings: &Settings, monitors: &[desktop::MonitorInfo], expected| {
+            let targets = pause_targets(settings, monitors);
+            // 前台判定按窗口所在屏，遮挡判定按各屏的覆盖率。
+            assert_eq!(targets.contains(&windows[0].rect), expected);
+            assert_eq!(
+                targets
+                    .iter()
+                    .any(|&target| windows_covered_by_grid(&windows, target)),
+                expected
+            );
+        };
+        check(&settings, &monitors, false);
+
+        settings.monitor_index = -1;
+        check(&settings, &monitors, true);
+
+        settings.monitor_index = 1;
+        settings.pause_monitor_scope = "all".into();
+        check(&settings, &monitors, true);
+
+        settings.pause_monitor_scope = "selected".into();
+        settings.pause_monitor_names = vec!["B".into()];
+        check(&settings, &monitors, false);
+        settings.pause_monitor_names = vec!["A".into()];
+        check(&settings, &monitors, true);
+        assert!(pause_targets(&settings, &monitors[1..]).is_empty());
+    }
+
+    #[test]
     fn desktop_foreground_never_counts_as_screen_coverage() {
         for algorithm in ["grid", "foreground", "all", "gamemode"] {
             let settings = Settings {
@@ -741,7 +853,17 @@ mod tests {
                 ..Settings::default()
             };
             assert!(
-                !monitor_covered(&settings, true),
+                !monitor_covered(
+                    &settings,
+                    &[RECT {
+                        right: 1920,
+                        bottom: 1080,
+                        ..RECT::default()
+                    }],
+                    HWND::default(),
+                    true,
+                    true,
+                ),
                 "{algorithm} 不应在桌面已经回到前台时继续判定为被遮挡"
             );
         }

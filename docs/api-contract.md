@@ -34,10 +34,12 @@ JSON 一律 **camelCase**。字段全部有默认值：文件缺失 / 坏掉 / �
 | `extraArgs` | string | `""` | 追加的启动参数（空格分隔）；排在宿主自己拼的参数之后，可以覆盖它们 |
 | `graphicsApi` | string | `"auto"` | `auto` / `d3d11` / `d3d12` → 壁纸进程的 `-force-d3d11` / `-force-d3d12`。**D3D12 下动态分辨率（`ScalableBufferManager`）才生效**，也就是 `renderScale` 只有选 D3D12 才有意义；改这一项会重启壁纸进程 |
 | `pauseOnFullscreen` | bool | `true` | 有应用遮挡桌面时暂停壁纸（判定见 `pauseAlgorithm`） |
+| `pauseMonitorScope` | string | `"wallpaper"` | 窗口类暂停条件的检测范围。`wallpaper` 跟随壁纸所在显示器，`all` 检测所有显示器，`selected` 只检测 `pauseMonitorNames` 中已连接的显示器。任意一块参与检测的显示器满足已启用的条件即可触发暂停 |
+| `pauseMonitorNames` | string[] | `[]` | 自选的显示器设备名，来自 `list_monitors` 的 `name` |
 | `pauseAlgorithm` | string | `"grid"` | 遮挡检测算法：`grid`（多窗口拼合，默认）/ `foreground`（仅前台窗口）/ `all`（任一窗口）/ `gamemode`（仅独占全屏游戏）。对齐 Lively 的 `ProcessMonitorAlgorithm`；桌面重新成为前台后不会再被后台的全屏窗口判定为遮挡 |
 | `pauseOnBattery` | bool | `false` | 使用电池时暂停壁纸 |
 | `pauseOnBatterySaver` | bool | `false` | 系统进入电池节能模式（Battery Saver）时暂停壁纸 |
-| `pauseWhenForeground` | bool | `false` | 前台有任意应用（非桌面）时暂停壁纸，比「遮挡」更激进 |
+| `pauseWhenForeground` | bool | `false` | 前台应用所在显示器位于检测范围时暂停壁纸，窗口无需铺满屏幕 |
 | `inputForward` | bool | `false` | 是否把鼠标/键盘转发给壁纸窗口（合成窗口消息，**不抢前台焦点**） |
 | `inputLocked` | bool | `false` | 锁定：完全不转发（防误触） |
 | `customParams` | array | 见下 | 透传给壁纸端的业务参数（宿主不解释语义） |
@@ -116,7 +118,7 @@ JSON 一律 **camelCase**。字段全部有默认值：文件缺失 / 坏掉 / �
   monitorIndex: number;
   startedAtMs: number;    // Unix 毫秒，0 = 未启动
   memoryMb: number;       // 0 = 未知
-  occluded: boolean;      // 被全屏应用遮挡
+  occluded: boolean;      // 检测范围内有显示器被应用遮挡
   inputForwarding: boolean;
   lastError: string;
 }

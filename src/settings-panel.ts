@@ -166,6 +166,15 @@ export function createGeneralTab(): Tab {
     patchSettings({ pauseWhenForeground: checked }),
   );
 
+  const pauseMonitorScope = h("select", { cls: "select" });
+  pauseMonitorScope.addEventListener("change", () => {
+    patchSettings({ pauseMonitorScope: pauseMonitorScope.value as Settings["pauseMonitorScope"] });
+  });
+  const pauseMonitorChoices = h("div", { cls: "pause-monitor-choices", attrs: { role: "group" } });
+  const pauseMonitorScopeRow = settingRow("", "", [
+    h("div", { cls: "pause-monitor-control" }, pauseMonitorScope, pauseMonitorChoices),
+  ]);
+
   // 遮挡检测算法（对齐 Lively 的 ProcessMonitorAlgorithm）
   const pauseAlgoSelect = h("select", { cls: "select", attrs: { style: "min-width:220px" } });
   for (const value of ["grid", "foreground", "all", "gamemode"] as const) {
@@ -182,6 +191,7 @@ export function createGeneralTab(): Tab {
   const pauseBody = h(
     "div",
     {},
+    pauseMonitorScopeRow.row,
     settingRow(t("settings.pauseOnFullscreen"), t("settings.pauseOnFullscreenHint"), [
       pauseFullscreen,
     ]).row,
@@ -302,6 +312,11 @@ export function createGeneralTab(): Tab {
 
   /* ------------------------------------------------------------ 渲染 */
 
+  function monitorLabel(m: MonitorInfo): string {
+    const primary = m.primary ? ` · ${t("settings.monitorPrimary")}` : "";
+    return t("settings.monitorItem", [m.name || `#${m.index}`, m.width, m.height, m.scaleFactor]) + primary;
+  }
+
   function renderMonitors(): void {
     const previous = String(getSettings().monitorIndex);
     const options: HTMLOptionElement[] = [];
@@ -309,16 +324,34 @@ export function createGeneralTab(): Tab {
     all.value = "-1";
     options.push(all);
     for (const m of monitors) {
-      const primary = m.primary ? ` · ${t("settings.monitorPrimary")}` : "";
-      const opt = h("option", {
-        text: t("settings.monitorItem", [m.name || `#${m.index}`, m.width, m.height, m.scaleFactor]) + primary,
-      });
+      const opt = h("option", { text: monitorLabel(m) });
       opt.value = String(m.index);
       options.push(opt);
     }
     monitorSelect.replaceChildren(...options);
     monitorSelect.value = previous;
     if (monitorSelect.selectedIndex < 0) monitorSelect.value = "-1";
+
+    pauseMonitorChoices.replaceChildren(...monitors.map((monitor) => {
+      const input = h("input", { type: "checkbox", value: monitor.name });
+      input.addEventListener("change", () => {
+        const names = getSettings().pauseMonitorNames;
+        const pauseMonitorNames = input.checked
+          ? [...names, monitor.name]
+          : names.filter((name) => name !== monitor.name);
+        patchSettings({ pauseMonitorNames });
+      });
+      return h("label", { cls: "row" }, input, monitorLabel(monitor));
+    }));
+    syncPauseMonitors(getSettings());
+  }
+
+  function syncPauseMonitors(s: Settings): void {
+    pauseMonitorScope.value = s.pauseMonitorScope;
+    pauseMonitorChoices.hidden = s.pauseMonitorScope !== "selected";
+    for (const input of pauseMonitorChoices.querySelectorAll("input")) {
+      input.checked = s.pauseMonitorNames.includes(input.value);
+    }
   }
 
   function renderStatic(): void {
@@ -336,6 +369,13 @@ export function createGeneralTab(): Tab {
     extraArgsInput.placeholder = t("settings.extraArgsPlaceholder");
     browseDirBtn.textContent = t("common.browse");
     resetDirBtn.textContent = t("settings.libraryDirReset");
+    const pauseScopeLabel = t("settings.pauseMonitorScope");
+    pauseMonitorScopeRow.setText(pauseScopeLabel, t("settings.pauseMonitorScopeHint"));
+    pauseMonitorScope.setAttribute("aria-label", pauseScopeLabel);
+    pauseMonitorChoices.setAttribute("aria-label", t("settings.pauseMonitorScope.selected"));
+    pauseMonitorScope.replaceChildren(...(["wallpaper", "all", "selected"] as const).map(
+      (value) => h("option", { value, text: t(`settings.pauseMonitorScope.${value}`) }),
+    ));
     renderMonitors();
   }
 
@@ -372,6 +412,7 @@ export function createGeneralTab(): Tab {
     setToggle(pauseBattery, s.pauseOnBattery);
     setToggle(pauseBatterySaver, s.pauseOnBatterySaver);
     setToggle(pauseForeground, s.pauseWhenForeground);
+    syncPauseMonitors(s);
     if (document.activeElement !== pauseAlgoSelect) pauseAlgoSelect.value = s.pauseAlgorithm;
     setToggle(inputForwardToggle, s.inputForward);
     setToggle(inputLockedToggle, s.inputLocked);

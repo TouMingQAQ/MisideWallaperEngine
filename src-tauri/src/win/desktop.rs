@@ -71,6 +71,17 @@ pub struct MonitorInfo {
     pub scale_factor: f32,
 }
 
+impl MonitorInfo {
+    pub fn rect(&self) -> RECT {
+        RECT {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.width,
+            bottom: self.y + self.height,
+        }
+    }
+}
+
 /// 记录上一次挂载的窗口，供重挂时判断。
 static ATTACHED: Mutex<Option<isize>> = Mutex::new(None);
 
@@ -694,12 +705,7 @@ pub fn target_rect(index: i32) -> RECT {
     let monitors = monitors();
     if index >= 0 {
         if let Some(monitor) = monitors.iter().find(|item| item.index == index) {
-            return RECT {
-                left: monitor.x,
-                top: monitor.y,
-                right: monitor.x + monitor.width,
-                bottom: monitor.y + monitor.height,
-            };
+            return monitor.rect();
         }
     }
     unsafe {

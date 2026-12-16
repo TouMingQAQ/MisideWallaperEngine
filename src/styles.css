@@ -543,6 +543,17 @@ input[type="range"]::-webkit-slider-thumb {
   flex-wrap: wrap;
 }
 
+.pause-monitor-control {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pause-monitor-choices {
+  text-align: left;
+}
+
 .nod-settings .switch input:disabled + .switch__track {
   opacity: 0.4;
   cursor: not-allowed;

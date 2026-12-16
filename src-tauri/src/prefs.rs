@@ -102,21 +102,23 @@ pub struct Settings {
     pub graphics_api: String,
 
     /* ------------------------------------------------------------- 行为 */
-    /// 全屏暂停总开关。命中（按 `pause_algorithm` 判定「有应用盖住屏幕」，或
-    /// `pause_when_foreground` 命中的前台应用）时挂起壁纸。
+    /// 应用盖住参与检测的显示器时暂停（按 `pause_algorithm` 判定）。
     pub pause_on_fullscreen: bool,
     /// 电池供电时暂停。
     pub pause_on_battery: bool,
     /// 电池节能模式（Battery Saver）开启时暂停。
     pub pause_on_battery_saver: bool,
-    /// 「前台有应用（非桌面、非壁纸）就暂停」——`pause_on_fullscreen` 的细化项，
-    /// 对齐 Lively 的 AppFocusPause：它只在全屏暂停开启时起作用。
+    /// 前台应用位于参与检测的显示器时暂停。
     pub pause_when_foreground: bool,
+    /// `wallpaper` / `all` / `selected`。
+    pub pause_monitor_scope: String,
+    /// 自选范围中的 Windows 显示器设备名。
+    pub pause_monitor_names: Vec<String>,
     /// 全屏 / 遮挡检测算法（对齐 Lively 的 ProcessMonitorAlgorithm）：
     /// * `grid`（默认，推荐）：把显示器切成 50px 网格，多个窗口**拼起来**盖满 ≥95% 才算遮挡；
     /// * `foreground`：只看前台窗口，它最大化或 ≥95% 显示器才算遮挡；
     /// * `all`：任一可见窗口最大化或 ≥95% 显示器就算遮挡；
-    /// * `gamemode`：只用系统 `SHQueryUserNotificationState` 判独占全屏游戏。
+    /// * `gamemode`：通过系统通知状态判独占全屏游戏，用前台窗口定位显示器。
     pub pause_algorithm: String,
 
     /* ------------------------------------------------------------- 输入 */
@@ -175,6 +177,8 @@ impl Default for Settings {
             pause_on_battery: false,
             pause_on_battery_saver: false,
             pause_when_foreground: false,
+            pause_monitor_scope: "wallpaper".to_string(),
+            pause_monitor_names: Vec::new(),
             pause_algorithm: "grid".to_string(),
 
             input_forward: false,
@@ -220,6 +224,11 @@ impl Settings {
         self.theme_mode = pick(&self.theme_mode, &["dark", "light", "system"], "dark");
         self.audio_source = pick(&self.audio_source, &["auto", "process", "off"], "auto");
         self.graphics_api = pick(&self.graphics_api, &["auto", "d3d11", "d3d12"], "auto");
+        self.pause_monitor_scope = pick(
+            &self.pause_monitor_scope,
+            &["wallpaper", "all", "selected"],
+            "wallpaper",
+        );
         self.pause_algorithm = pick(
             &self.pause_algorithm,
             &["grid", "foreground", "all", "gamemode"],
@@ -693,6 +702,15 @@ mod tests {
         }
         .normalized();
         assert_eq!(off.report_port, 0);
+    }
+
+    #[test]
+    fn legacy_pause_settings_follow_the_wallpaper_monitor() {
+        let settings: Settings = serde_json::from_str(r#"{"monitorIndex":1,"pauseOnFullscreen":true}"#)
+            .expect("old settings should deserialize");
+        assert_eq!(settings.monitor_index, 1);
+        assert_eq!(settings.pause_monitor_scope, "wallpaper");
+        assert!(settings.pause_monitor_names.is_empty());
     }
 
     #[test]

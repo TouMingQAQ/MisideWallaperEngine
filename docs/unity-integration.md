@@ -71,16 +71,9 @@ AudioLinkDemo.cs       ← 示例（可选，先看效果用）
 
 ### 关于目标帧率
 
-宿主会通过配置包下发 `targetFps`（默认 60），`MisideAudioLink` 默认会把它写进 `Application.targetFrameRate`。
+Windows 宿主通过配置包下发 `targetFps` 和 `vsync`。默认关闭垂直同步，目标帧率为 60。可手动设为 1–360 FPS，或选择「不限」。
 
-注意：**`QualitySettings.vSyncCount` 不为 0 时，垂直同步会盖掉 `targetFrameRate`**。想让帧率限制真正生效：
-
-```csharp
-// 放在你自己的启动脚本里
-QualitySettings.vSyncCount = 0;
-```
-
-壁纸场景一般建议 `vSyncCount = 0` + `targetFrameRate = 30` 或 `60`，能明显降低 CPU/GPU 占用。
+`MisideAudioLink` 在 `applyTargetFramerate` 开启时应用这两项设置。垂直同步开启时，由显示器刷新率决定帧率。关闭后恢复已保存的帧率上限。「不限」通过将 `Application.targetFrameRate` 设为 `-1` 清除手动上限。
 
 ### 关于渲染倍率（`applyRenderScale`，默认开启）
 
@@ -280,7 +273,7 @@ void Update()
 | 数值一直不动 | `Run In Background` 没开，Unity 暂停了；或者 `Paused` 为 true |
 | 频谱只在最左边有值 | 频谱是对数频率轴，低频本来就占前几根柱子；用 `GetBandAt` 均匀取样 |
 | 鼠标没反应 | 输入转发没开 / 用了新版 Input System（见第 5 节）/ 没检查 `PointerInside` |
-| 帧率限制没生效 | `QualitySettings.vSyncCount` 不是 0 |
+| 帧率限制没生效 | 检查控制端是否开启了「垂直同步」，以及壁纸端是否使用支持该设置的 `MisideAudioLink` |
 | 宿主改了「渲染倍率」但画面/GPU 没变化 | Windows 上是 DX11（动态分辨率只支持 DX12）；或者 URP Asset 的 Render Scale 盖住了；或者 `applyRenderScale` 被关掉了；或者用了 `RenderTexture` 但没开 `useDynamicScale` |
 | 壁纸静止但 exe 没崩 | 失焦被 Unity 暂停（`Run In Background`），或者宿主因为全屏应用/电池策略挂起了进程 |
 

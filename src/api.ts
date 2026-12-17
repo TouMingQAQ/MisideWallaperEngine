@@ -45,6 +45,7 @@ export interface Settings {
   volume: number;
   muted: boolean;
   targetFps: number;
+  vsync: boolean;
   renderScale: number;
   monitorIndex: number;
   extraArgs: string;
@@ -278,6 +279,7 @@ export const DEFAULT_SETTINGS: Settings = {
   volume: 1.0,
   muted: false,
   targetFps: 60,
+  vsync: false,
   renderScale: 1.0,
   // 与 Rust 侧默认值保持一致：0 = 只铺主显示器（-1 才是「全部显示器」）
   monitorIndex: 0,

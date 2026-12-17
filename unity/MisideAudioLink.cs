@@ -602,9 +602,9 @@ namespace MisideWallpaper
         [Tooltip("频谱柱与波形包络的半衰期（秒）。")]
         public float spectrumSmoothingHalfLife = 0.05f;
 
-        /// <summary>是否把宿主下发的目标帧率写进 Application.targetFrameRate。</summary>
+        /// <summary>是否应用宿主下发的目标帧率和 Windows 垂直同步设置。</summary>
         [Header("行为")]
-        [Tooltip("把配置包里的 targetFps 应用到 Application.targetFrameRate。")]
+        [Tooltip("应用配置包里的目标帧率和 Windows 垂直同步设置。")]
         public bool applyTargetFramerate = true;
 
         /// <summary>暂停时是否暂停 AudioListener。</summary>
@@ -638,7 +638,8 @@ namespace MisideWallpaper
         private struct ConfigData
         {
             public bool Valid;
-            public int TargetFps;
+            public int? TargetFps;
+            public bool? VSync;
             public float RenderScale;
             public bool Muted;
             public float Volume;
@@ -875,7 +876,7 @@ namespace MisideWallpaper
         // ---------------------------------------------------------------------
 
         /// <summary>宿主下发的目标帧率，0 = 不限。</summary>
-        public int TargetFps { get { return _appliedConfig.TargetFps; } }
+        public int TargetFps { get { return _appliedConfig.TargetFps.GetValueOrDefault(); } }
 
         /// <summary>
         /// 宿主下发的渲染倍率（0.25–1.0，正常只有 0.5 / 0.75 / 1.0）。
@@ -1283,7 +1284,9 @@ namespace MisideWallpaper
             float floatValue;
             bool boolValue;
 
-            if (MisideProtocol.TryGetJsonInt(buffer, jsonStart, jsonLength, "targetFps", out intValue)) config.TargetFps = intValue;
+            if (MisideProtocol.TryGetJsonInt(buffer, jsonStart, jsonLength, "targetFps", out intValue) && intValue >= 0)
+                config.TargetFps = intValue;
+            if (MisideProtocol.TryGetJsonBool(buffer, jsonStart, jsonLength, "vsync", out boolValue)) config.VSync = boolValue;
             // renderScale：缺字段（老版本宿主）或数值非法时一律回退到 1.0 = 不降分辨率，
             // 绝不把 0/NaN 这种值传到 ScalableBufferManager 去。
             if (MisideProtocol.TryGetJsonFloat(buffer, jsonStart, jsonLength, "renderScale", out floatValue))
@@ -1514,10 +1517,23 @@ namespace MisideWallpaper
             if (!config.Valid) return;
             _appliedConfig = config;
 
-            if (applyTargetFramerate && config.TargetFps > 0 && Application.targetFrameRate != config.TargetFps)
+            if (applyTargetFramerate)
             {
-                Application.targetFrameRate = config.TargetFps;
-                Log(MisideLogLevel.Verbose, "已把 Application.targetFrameRate 设为 " + config.TargetFps + "。");
+                int target = config.TargetFps.GetValueOrDefault();
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+                // 旧版宿主只发送目标帧率，按关闭垂直同步处理才能应用限帧。
+                if (config.VSync.HasValue || config.TargetFps.HasValue)
+                {
+                    int syncCount = config.VSync == true ? 1 : 0;
+                    if (QualitySettings.vSyncCount != syncCount) QualitySettings.vSyncCount = syncCount;
+                }
+                if (config.TargetFps == 0) target = -1;
+#endif
+                if (target != 0 && Application.targetFrameRate != target)
+                {
+                    Application.targetFrameRate = target;
+                    Log(MisideLogLevel.Verbose, "已把 Application.targetFrameRate 设为 " + target + "。");
+                }
             }
             if (pauseAudioListenerWhenPaused) AudioListener.pause = Paused;
 

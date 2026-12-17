@@ -28,7 +28,8 @@ JSON 一律 **camelCase**。字段全部有默认值：文件缺失 / 坏掉 / �
 | `audioFrameRate` | number | `60` | 推流帧率上限，`0` = 不限制 |
 | `volume` | number | `1.0` | 壁纸进程音量 0–1（走 WASAPI 会话音量） |
 | `muted` | bool | `false` | 壁纸进程静音 |
-| `targetFps` | number | `60` | 目标帧率，`0` = 不限；写入配置包告知 Unity（`Application.targetFrameRate`） |
+| `targetFps` | number | `60` | 目标帧率，限帧范围 1–360；`0` = 不限 |
+| `vsync` | bool | `false` | Windows 垂直同步。开启时以显示器刷新率为准 |
 | `renderScale` | number | `1.0` | 渲染倍率 0.5 / 0.75 / 1.0。**不改变窗口尺寸**（窗口永远铺满显示器），通过配置包由 Unity 端 `ScalableBufferManager.ResizeBuffers` 落地；Windows 独立平台的动态分辨率需要 **DirectX 12**，D3D11 下无效（Unity 手册的限制） |
 | `monitorIndex` | number | `0` | 挂到第几台显示器，`-1` = 全部显示器（整个虚拟桌面），`0` = 主显示器 |
 | `extraArgs` | string | `""` | 追加的启动参数（空格分隔）；排在宿主自己拼的参数之后，可以覆盖它们 |
@@ -309,6 +310,7 @@ JSON 形如：
 {
   "type": "config",
   "targetFps": 60,
+  "vsync": false,
   "renderScale": 1.0,
   "muted": false,
   "volume": 1.0,
@@ -331,8 +333,7 @@ JSON 形如：
 
 > `renderScale`（0.5 / 0.75 / 1.0）落地方式是 Unity 端的 `ScalableBufferManager.ResizeBuffers(scale, scale)`：
 > 壁纸窗口永远铺满整块显示器，降的是内部分辨率。宿主**不能**靠缩小窗口来实现倍率 ——
-> 那只会让壁纸缩在屏幕一角。`targetFps` 同理，由 Unity 端 `Application.targetFrameRate` 落地。
-> 随程序提供的 `unity/MisideAudioLink.cs` 已经处理了这两项（`applyTargetFramerate` / `applyRenderScale`）。
+> 那只会让壁纸缩在屏幕一角。随程序提供的 `unity/MisideAudioLink.cs` 也会应用 `targetFps` 和 `vsync`。
 
 连接建立后立刻发一次，之后每 1 秒一次，设置变化时立刻补一发。
 

@@ -74,17 +74,19 @@ export function createGeneralTab(): Tab {
 
   /* ------------------------------------------------------------ 壁纸进程 */
 
+  const vsyncToggle = toggle(getSettings().vsync, (checked) => patchSettings({ vsync: checked }));
+  const vsyncRow = settingRow("", "", vsyncToggle);
   const fpsUnlimited = h("input", { type: "checkbox" });
-  const fpsInput = numberInput(getSettings().targetFps, (value) =>
-    patchSettings({ targetFps: Math.max(0, Math.round(value)) }),
-    { min: 0, max: 480, width: 96 },
+  const parseTargetFps = (value: number) => Math.min(360, Math.max(1, Math.round(value)));
+  const fpsInput = numberInput(getSettings().targetFps || 60, (value) =>
+    patchSettings({ targetFps: parseTargetFps(value) }),
+    { min: 1, max: 360, width: 96 },
   );
   const fpsUnlimitedLabel = h("span", { cls: "muted", text: t("common.unlimited") });
-  const fpsWrap = h("div", { cls: "row" }, fpsInput, fpsUnlimited, fpsUnlimitedLabel);
+  const fpsWrap = h("div", { cls: "row" }, fpsInput, h("label", { cls: "row" }, fpsUnlimited, fpsUnlimitedLabel));
+  const fpsRow = settingRow("", "", fpsWrap);
   fpsUnlimited.addEventListener("change", () => {
-    const unlimited = fpsUnlimited.checked;
-    fpsInput.disabled = unlimited;
-    patchSettings({ targetFps: unlimited ? 0 : Math.max(1, Number(fpsInput.value) || 60) });
+    patchSettings({ targetFps: fpsUnlimited.checked ? 0 : parseTargetFps(fpsInput.valueAsNumber || 60) });
   });
 
   const renderSeg = segmented<string>(
@@ -141,7 +143,8 @@ export function createGeneralTab(): Tab {
   const processBody = h(
     "div",
     {},
-    settingRow(t("settings.targetFps"), t("settings.targetFpsHint"), [fpsWrap]).row,
+    vsyncRow.row,
+    fpsRow.row,
     settingRow(t("settings.renderScale"), t("settings.renderScaleHint"), [renderSeg.element]).row,
     settingRow(t("settings.graphicsApi"), t("settings.graphicsApiHint"), [graphicsSeg.element]).row,
     settingRow(t("settings.monitor"), t("settings.monitorHint"), [monitorSelect]).row,
@@ -365,6 +368,10 @@ export function createGeneralTab(): Tab {
     const langOptions = languageSelect.querySelectorAll("option");
     if (langOptions[0]) langOptions[0].textContent = t("settings.languageZh");
     if (langOptions[1]) langOptions[1].textContent = t("settings.languageEn");
+    vsyncRow.setText(t("settings.vsync"), t("settings.vsyncHint"));
+    vsyncToggle.querySelector("input")?.setAttribute("aria-label", t("settings.vsync"));
+    fpsRow.setText(t("settings.targetFps"), t("settings.targetFpsHint"));
+    fpsInput.setAttribute("aria-label", t("settings.targetFps"));
     fpsUnlimitedLabel.textContent = t("common.unlimited");
     extraArgsInput.placeholder = t("settings.extraArgsPlaceholder");
     browseDirBtn.textContent = t("common.browse");
@@ -386,10 +393,11 @@ export function createGeneralTab(): Tab {
     themeSeg.setValue(s.themeMode);
     languageSelect.value = s.language;
 
-    const fpsOn = s.targetFps === 0;
-    fpsUnlimited.checked = fpsOn;
-    fpsInput.disabled = fpsOn;
-    if (!fpsOn && (force || fpsInput.value !== String(s.targetFps))) {
+    const unlimited = s.targetFps === 0;
+    fpsUnlimited.checked = unlimited;
+    fpsUnlimited.disabled = s.vsync;
+    fpsInput.disabled = s.vsync || unlimited;
+    if (!unlimited && (force || fpsInput.value !== String(s.targetFps))) {
       fpsInput.value = String(s.targetFps);
     }
     renderSeg.setValue(String(s.renderScale));
@@ -407,6 +415,7 @@ export function createGeneralTab(): Tab {
       const input = wrap.querySelector("input");
       if (input && input.checked !== checked) input.checked = checked;
     };
+    setToggle(vsyncToggle, s.vsync);
     setToggle(mutedToggle, s.muted);
     setToggle(pauseFullscreen, s.pauseOnFullscreen);
     setToggle(pauseBattery, s.pauseOnBattery);

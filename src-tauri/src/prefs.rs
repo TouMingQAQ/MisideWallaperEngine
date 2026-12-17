@@ -89,6 +89,7 @@ pub struct Settings {
     pub muted: bool,
     /// 目标帧率，`0` = 不限。
     pub target_fps: u32,
+    pub vsync: bool,
     /// 渲染倍率：0.5 / 0.75 / 1.0。
     pub render_scale: f32,
     /// `-1` = 全部显示器。
@@ -164,6 +165,7 @@ impl Default for Settings {
             volume: 1.0,
             muted: false,
             target_fps: 60,
+            vsync: false,
             render_scale: 1.0,
             // 默认只铺**主显示器**：桌面层 WorkerW 覆盖的是整个虚拟桌面，选「全部显示器」时
             // 窗口会把多屏之间的空洞一起盖住（两块屏错位时尤其明显），所以开箱给一个
@@ -258,12 +260,7 @@ impl Settings {
         };
 
         self.volume = clamp_finite(self.volume, 0.0, 1.0, 1.0);
-        self.target_fps = match self.target_fps {
-            0 => 0,
-            value if value < 15 => 30,
-            value if value > 360 => 360,
-            value => value,
-        };
+        self.target_fps = self.target_fps.min(360);
         self.render_scale = match self.render_scale {
             value if (value - 0.5).abs() < 0.01 => 0.5,
             value if (value - 0.75).abs() < 0.01 => 0.75,
@@ -482,6 +479,15 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"language":"en-US"}"#).expect("partial");
         assert_eq!(partial.language, "en-US");
         assert_eq!(partial.udp_port, 47810);
+        assert!(!partial.vsync);
+    }
+
+    #[test]
+    fn target_fps_accepts_one_and_keeps_an_explicit_unlimited_setting() {
+        for (target_fps, expected) in [(0, 0), (1, 1), (360, 360), (361, 360)] {
+            let settings = Settings { target_fps, ..Default::default() }.normalized();
+            assert_eq!(settings.target_fps, expected);
+        }
     }
 
     #[test]
@@ -502,7 +508,7 @@ mod tests {
         assert_eq!(dirty.theme_mode, "dark");
         assert_eq!(dirty.volume, 1.0);
         assert_eq!(dirty.render_scale, 1.0);
-        assert_eq!(dirty.target_fps, 30);
+        assert_eq!(dirty.target_fps, 5);
         assert_eq!(dirty.audio_process, "cloudmusic.exe");
     }
 

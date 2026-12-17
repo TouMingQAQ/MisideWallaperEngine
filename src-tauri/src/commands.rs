@@ -837,9 +837,11 @@ fn save_settings(
     audio_link::configure(&next);
     prefs::broadcast(&app, &next);
 
-    // 自定义参数变了就立刻补发一次配置包：主界面「点一次头」这类按钮靠它即时生效，
-    // 否则最坏要等满一个 1 秒周期，点下去像是没反应。
-    if previous.custom_params != next.custom_params {
+    // 互动参数和帧率变更立刻补发，避免等待下一次配置广播。
+    if previous.custom_params != next.custom_params
+        || previous.target_fps != next.target_fps
+        || previous.vsync != next.vsync
+    {
         audio_link::flush_config();
     }
 

@@ -857,6 +857,7 @@ fn config_json(link: &AudioLink) -> String {
     let value = serde_json::json!({
         "type": "config",
         "targetFps": link.settings.target_fps,
+        "vsync": link.settings.vsync,
         "renderScale": link.settings.render_scale,
         "muted": link.settings.muted,
         "volume": link.settings.volume,
@@ -1171,6 +1172,22 @@ mod tests {
             value.get("reportPort").and_then(|v| v.as_u64()),
             Some(crate::prefs::DEFAULT_REPORT_PORT as u64)
         );
+    }
+
+    #[test]
+    fn config_json_carries_the_frame_rate_limit_and_vsync_separately() {
+        for (target_fps, vsync) in [(1, false), (1, true), (0, false)] {
+            let settings = Settings {
+                target_fps,
+                vsync,
+                ..Settings::default()
+            }
+            .normalized();
+            let link = AudioLink::new(&settings);
+            let config: serde_json::Value = serde_json::from_str(&config_json(&link)).unwrap();
+            assert_eq!(config["targetFps"].as_u64(), Some(u64::from(target_fps)));
+            assert_eq!(config["vsync"].as_bool(), Some(vsync));
+        }
     }
 
     #[test]

@@ -80,6 +80,7 @@
 {
   "type": "config",
   "targetFps": 60,
+  "vsync": false,
   "renderScale": 1.0,
   "muted": false,
   "volume": 1.0,
@@ -98,7 +99,8 @@
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `targetFps` | int | 目标帧率，`0` = 不限（建议接收端写进 `Application.targetFrameRate`） |
+| `targetFps` | int | 目标帧率，限帧范围 1–360；`0` = 不限 |
+| `vsync` | bool | Windows 垂直同步，默认 `false`。开启时由显示器刷新率决定帧率 |
 | `renderScale` | number | **渲染倍率**，合法范围 **0.25–1.0**（宿主 UI 上只有 0.5 / 0.75 / 1.0）。**只降 Unity 的内部分辨率，窗口照旧铺满整块显示器**；落地方式见下面 §2.2.1 |
 | `muted` | bool | 宿主是否把壁纸进程静音（宿主走 WASAPI 会话音量，Unity 内部音源不受它影响） |
 | `volume` | number | 宿主设置的壁纸音量 0–1 |
@@ -279,7 +281,8 @@
 | `bpm` | 匀速旋转速度、循环动画速度、节拍同步 | `拍长 = 60 / bpm` 秒；`0` 表示未知 |
 | `spectrum[128]` | 频谱条、地形高度、顶点位移、灯光阵列 | 只需要 N 根柱子时用 `GetBandAt(i/(N-1))` 或按区间取最大值 |
 | `waveform` `(min,max)` | 示波器、线条粗细、波形带、音频响应曲线 | 偶字节 = min，奇字节 = max；两者都归一化到 -1–1 |
-| `targetFps` | 写进 `Application.targetFrameRate` | 建议只在值变化时写 |
+| `targetFps` | 写进 `Application.targetFrameRate`，`0` 转为 `-1` | 垂直同步关闭时生效 |
+| `vsync` | `true` 时将 `QualitySettings.vSyncCount` 设为 `1`，`false` 时设为 `0` | 旧版宿主仅发送 `targetFps` 时，Windows 接收端关闭垂直同步以应用限帧 |
 | `renderScale` | 写进 `ScalableBufferManager.ResizeBuffers(scale, scale)`，同时把 `Camera.allowDynamicResolution` 打开 | 只降内部分辨率，窗口照旧铺满；Windows 上需 DirectX 12。详见 §2.2.1 |
 | `muted` / `volume` | 自行控制 Unity 内部音源；做 UI 提示 | 宿主侧的静音走 WASAPI，不影响 Unity 内部音频 |
 | `paused` | 暂停动画 / 降低更新频率 / 停止粒子 | 默认**不要**改 `Time.timeScale`（会连带影响用户逻辑） |

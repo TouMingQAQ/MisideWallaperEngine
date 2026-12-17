@@ -202,7 +202,9 @@ const zhCN = {
   "settings.languageEn": "English",
   "settings.groupProcess": "壁纸进程",
   "settings.targetFps": "目标帧率",
-  "settings.targetFpsHint": "写入配置包，Unity 侧设置 Application.targetFrameRate；0 = 不限。",
+  "settings.targetFpsHint": "可设置 1–360 FPS，也可选择不限。",
+  "settings.vsync": "垂直同步",
+  "settings.vsyncHint": "开启后，壁纸按显示器刷新率同步，手动限帧暂停生效。",
   "settings.renderScale": "渲染倍率",
   "settings.renderScaleHint": "窗口照旧铺满整块屏幕，只降低 Unity 的内部分辨率（需要 DirectX 12）。",
   "settings.graphicsApi": "图形 API",
@@ -548,8 +550,9 @@ const enUS: Record<I18nKey, string> = {
   "settings.languageEn": "English",
   "settings.groupProcess": "Wallpaper process",
   "settings.targetFps": "Target frame rate",
-  "settings.targetFpsHint":
-    "Sent in the config packet; Unity applies it via Application.targetFrameRate. 0 = unlimited.",
+  "settings.targetFpsHint": "Set a limit between 1 and 360 FPS, or choose Unlimited.",
+  "settings.vsync": "Vertical sync",
+  "settings.vsyncHint": "Syncs the wallpaper to the display refresh rate and overrides the manual frame rate limit.",
   "settings.renderScale": "Render scale",
   "settings.renderScaleHint":
     "The window still fills the screen; only Unity's internal resolution is reduced (requires DirectX 12).",

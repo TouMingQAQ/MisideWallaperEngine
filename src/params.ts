@@ -8,6 +8,7 @@ const NOD_RANGES = [
   ["nodDownSpeed", 0, 2, "0.20"], ["nodUpSpeed", 0, 2, "0.45"],
 ] as const;
 const NOD_SWITCHES = ["nodEnabled", "nodAdaptive", "nodPredict"] as const;
+const INTERACTION_SWITCHES = ["gazeFollow", "fingerFollow"] as const;
 
 function setWallpaperParam(key: string, value: string): void {
   const customParams = [...getSettings().customParams];
@@ -87,12 +88,14 @@ export function createMitaTab(): Tab {
   const outfitRow = settingRow("", "", [outfit]);
   const bgRow = settingRow("", "", [background.element]);
   const appearance = card("", "", h("div", {}, outfitRow.row, bgRow.row));
-  /* ------------------------------------------------------------ 米塔点头 */
 
-  const nodSwitches = NOD_SWITCHES.map((key) => {
+  const createSwitch = <Key extends string>(key: Key) => {
     const control = toggle(true, (checked) => setWallpaperParam(key, checked ? "1" : "0"));
     return { key, input: control.querySelector("input")!, row: settingRow("", "", control) };
-  });
+  };
+  const interactionSwitches = INTERACTION_SWITCHES.map(createSwitch);
+  const interaction = card("", "", h("div", {}, ...interactionSwitches.map(({ row }) => row.row)));
+  const nodSwitches = NOD_SWITCHES.map(createSwitch);
   const nodRanges = NOD_RANGES.map(([key, min, max, initial]) => {
     const range = h("input", { type: "range" });
     range.min = String(min);
@@ -124,11 +127,15 @@ export function createMitaTab(): Tab {
 
   function render(): void {
     const s = getSettings();
+    const readParam = (key: string) => s.customParams.find((p) => p.key.toLowerCase() === key.toLowerCase())?.value;
+    const isOn = (key: string) => !/^(0|false|off|no)$/i.test(readParam(key)?.trim() ?? "1");
+    interaction.setText(t("mita.interaction"), "");
     nodCard.setText(t("settings.nodTitle"), "");
     resetNod.textContent = t("settings.nodReset");
-    for (const { key, input, row } of nodSwitches) {
+    for (const { key, input, row } of [...interactionSwitches, ...nodSwitches]) {
       const label = t(`settings.${key}`);
       input.setAttribute("aria-label", label);
+      input.checked = isOn(key);
       row.setText(label, t(`settings.${key}Hint`));
     }
     for (const { key, row, range } of nodRanges) {
@@ -137,23 +144,20 @@ export function createMitaTab(): Tab {
       row.setText(label, key === "nodSensitivity" ? t("settings.nodSensitivityHint") :
         key.endsWith("Speed") ? t("settings.nodSpeedHint") : "");
     }
-    const readNod = (key: string) => s.customParams.find((p) => p.key.toLowerCase() === key.toLowerCase())?.value;
-    const isOn = (key: string) => !/^(0|false|off|no)$/i.test(readNod(key)?.trim() ?? "1");
     const enabled = isOn("nodEnabled");
     const adaptive = enabled && isOn("nodAdaptive");
     for (const { key, input } of nodSwitches) {
-      input.checked = isOn(key);
       input.disabled = key === "nodPredict" ? !adaptive : key === "nodAdaptive" && !enabled;
     }
     analysis.sync(s.audioEnabled && enabled, adaptive && isOn("nodPredict"));
     for (const { key, range, value, initial } of nodRanges) {
-      const raw = Number(readNod(key) || (key.endsWith("Speed") && readNod("nodSpeed")) || initial);
+      const raw = Number(readParam(key) || (key.endsWith("Speed") && readParam("nodSpeed")) || initial);
       range.value = Number.isFinite(raw) ? String(raw) : initial;
       value.textContent = `${Number(range.value).toFixed(2)}×`;
       range.disabled = !enabled;
     }
 
-    const selected = readNod("costume") || "random";
+    const selected = readParam("costume") || "random";
     // 与 DataClothesMita 的 fileSave 一致。壁纸启动或上报中断时仍可选择。
     const choices = new Map([
       ["random", t("params.value.random")],
@@ -174,7 +178,7 @@ export function createMitaTab(): Tab {
     outfitRow.setText(t("params.key.costume"), "");
     bgRow.setText(t("mita.background"), "");
     background.setLabels([t("mita.seasonal"), t("mita.classic"), t("mita.halloween"), t("mita.christmas")]);
-    const mode = readNod("background") || "0";
+    const mode = readParam("background") || "0";
     background.setValue(modes.includes(mode) ? mode : "0");
   }
 
@@ -185,7 +189,7 @@ export function createMitaTab(): Tab {
     stop = undefined;
   }
   return {
-    element: h("div", { cls: "page" }, appearance.element, nodCard.element),
+    element: h("div", { cls: "page" }, appearance.element, interaction.element, nodCard.element),
     onShow() {
       hide();
       render();

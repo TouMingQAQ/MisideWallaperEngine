@@ -311,6 +311,12 @@ impl AudioLink {
             let _ = socket.send_to(&packet, target);
         }
     }
+
+    fn send_config(&mut self, now: Instant) {
+        let json = config_json(self);
+        self.send_json(TYPE_CONFIG, &json);
+        self.last_config = Some(now);
+    }
 }
 
 /// 立即重发一次配置包（不等下一个 1 秒周期）。
@@ -318,18 +324,13 @@ impl AudioLink {
 /// 用在"用户刚点了按钮、希望壁纸马上有反应"的场景：配置包平时每秒一发，
 /// 若不自作主张补一发，点一次头最坏要等 1 秒才生效，手感像卡了。
 ///
-/// 由 `settings` 变化触发（见 `commands::save_settings`）；没在推流时静默跳过。
+/// 由 `settings` 变化触发（见 `commands::save_settings`），与音频推流开关无关。
 pub fn flush_config() {
     let mut guard = lock();
     let Some(link) = guard.as_mut() else {
         return;
     };
-    if !link.enabled {
-        return;
-    }
-    let json = config_json(link);
-    link.send_json(TYPE_CONFIG, &json);
-    link.last_config = Some(Instant::now());
+    link.send_config(Instant::now());
 }
 
 fn net_interval(fps: u32) -> Duration {
@@ -801,15 +802,13 @@ fn pump_once<R: Runtime>(app: &AppHandle<R>) {
     };
     let now = Instant::now();
 
-    // 配置包：起流立刻一发，之后每秒一发
+    // 配置包独立于音频帧，周期发送也能覆盖启动较晚的壁纸。
     let config_due = link
         .last_config
         .map(|at| now.duration_since(at) >= CONFIG_INTERVAL)
         .unwrap_or(true);
-    if config_due && link.enabled {
-        link.last_config = Some(now);
-        let json = config_json(link);
-        link.send_json(TYPE_CONFIG, &json);
+    if config_due {
+        link.send_config(now);
     }
 
     // 输入包：只在转发打开时按 60Hz 发
@@ -1172,6 +1171,36 @@ mod tests {
             value.get("reportPort").and_then(|v| v.as_u64()),
             Some(crate::prefs::DEFAULT_REPORT_PORT as u64)
         );
+    }
+
+    #[test]
+    fn follow_settings_are_sent_with_audio_disabled() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let settings = Settings {
+            audio_enabled: false,
+            udp_port: receiver.local_addr().unwrap().port(),
+            custom_params: [("gazeFollow", "0"), ("fingerFollow", "1")]
+                .into_iter()
+                .map(|(key, value)| crate::prefs::CustomParam {
+                    key: key.into(),
+                    value: value.into(),
+                    locked: false,
+                })
+                .collect(),
+            ..Settings::default()
+        }
+        .normalized();
+        let mut link = AudioLink::new(&settings);
+        link.send_config(Instant::now());
+
+        let mut packet = [0; 4096];
+        let size = receiver.recv(&mut packet).unwrap();
+        assert_eq!(packet[5], TYPE_CONFIG);
+        let config: serde_json::Value = serde_json::from_slice(&packet[16..size]).unwrap();
+        let params = config["params"].as_array().unwrap();
+        assert!(params.iter().any(|p| p["key"] == "gazeFollow" && p["value"] == "0"));
+        assert!(params.iter().any(|p| p["key"] == "fingerFollow" && p["value"] == "1"));
     }
 
     #[test]
